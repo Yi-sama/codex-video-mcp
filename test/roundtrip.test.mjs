@@ -214,6 +214,23 @@ test('a large batch still requires consent, and bad references have a precise er
   assert.deepEqual(events,['read','read','write','read','read','write']);
 });
 
+test('the client can wait for a decision and collect it without asking twice',async t=>{
+  const {ui,events,call,pending,success}=await fixture(t,'read');
+  const id=await pending(list);
+  for(const waitSeconds of [-1,0.2,26,null,'5']) {
+    const invalid=await call(result,{id,waitSeconds});
+    assert.equal(JSON.parse(invalid.content[0].text).error.code,'INVALID_ARGUMENTS');
+  }
+  const collecting=success(result,{id,waitSeconds:3});
+  await new Promise(resolve=>setTimeout(resolve,60));
+  assert.deepEqual(events,[]);
+  const decision=await ui({op:'decide',id,allow:true,subject:account.subject});
+  assert.equal(decision.status,'completed');
+  assert.deepEqual((await collecting).projects,[]);
+  assert.equal((await ui({op:'operation',id})).pending.collected,true);
+  assert.deepEqual(events,['read']);
+});
+
 test('declining a pending write leaves the workspace untouched',async t=>{
   const {ui,events,call,pending,approve}=await fixture(t,'write');
   const {revision}=await approve(list);

@@ -167,6 +167,7 @@ test('registration restricts callbacks, grant types, client authentication and p
 });
 
 test('a read-only public client cannot ask for more scope or obtain an unregistered refresh grant',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,0,1)});
   const {options:{db}}=fixture(t);
   const provider=createProvider({db,origin});
   const client=provider.clientsStore.registerClient({
@@ -185,6 +186,11 @@ test('a read-only public client cannot ask for more scope or obtain an unregiste
   const tokens=await provider.exchangeAuthorizationCode(client,code,undefined,callback);
   assert.equal(tokens.refresh_token,undefined);
   assert.equal(tokens.scope,read);
+  assert.equal(tokens.expires_in,900);
+  const restored=createProvider({db,origin});
+  t.mock.timers.tick(900_000);
+  await assert.rejects(restored.verifyAccessToken(tokens.access_token),invalidToken);
+  assert.deepEqual(restored.grants('12'),[]);
 });
 
 test('one-time consent and code bind subject, client, callback, scopes and resource',async t=>{
@@ -261,7 +267,7 @@ test('new consent replaces only this subject and client, also invalidating unuse
   assert.equal(provider.grants('12').length,1);
 });
 
-test('flows, codes, access and refresh expire independently, secrets stay out of SQLite',async t=>{
+test('flows, codes and access expire independently, secrets stay out of SQLite',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,0,1)});
   const {provider,client,start,approve,exchange,options:{db}}=fixture(t);
   const persisted=()=>['oauth_config','oauth_clients','oauth_flows','oauth_grants','oauth_tokens']
@@ -280,10 +286,91 @@ test('flows, codes, access and refresh expire independently, secrets stay out of
   const first=await exchange(await approve('write'));
   assert.ok(!persisted().includes(first.access_token));
   assert.ok(!persisted().includes(first.refresh_token));
+  assert.equal(first.expires_in,900);
   t.mock.timers.tick(first.expires_in*1000);
   await assert.rejects(provider.verifyAccessToken(first.access_token),invalidToken);
   const renewed=await provider.exchangeRefreshToken(client,first.refresh_token);
+  assert.equal(renewed.expires_in,900);
+  assert.ok(!persisted().includes(first.refresh_token));
+  assert.ok(!persisted().includes(renewed.refresh_token));
+});
+
+test('a refresh grant survives years of inactivity and restarts until explicitly revoked',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,0,1)});
+  const {provider,client,approve,exchange,options}=fixture(t);
+  const first=await exchange(await approve('write'));
+  const [grant]=provider.grants('12');
+  t.mock.timers.tick(3*365*86400_000);
+  const restored=createProvider(options);
+  assert.deepEqual(restored.grants('12'),[grant]);
+  assert.equal(restored.active('12',grant.id,client.client_id),true);
+  await assert.rejects(restored.verifyAccessToken(first.access_token),invalidToken);
+  const next=await restored.exchangeRefreshToken(client,first.refresh_token);
+  assert.equal(next.expires_in,900);
+  assert.deepEqual((await restored.verifyAccessToken(next.access_token)).scopes,[read,write]);
+  t.mock.timers.tick(366*86400_000);
+  const current=await restored.exchangeRefreshToken(client,next.refresh_token);
+  assert.equal(restored.revokeGrant('12',grant.id),true);
+  const reopened=createProvider(options);
+  assert.deepEqual(reopened.grants('12'),[]);
+  await assert.rejects(reopened.verifyAccessToken(current.access_token),invalidToken);
+  await assert.rejects(reopened.exchangeRefreshToken(client,current.refresh_token),invalidGrant);
+});
+
+test('upgrade preserves only live exchanged refresh grants without extending access or codes',async t=>{
+  const now=Date.UTC(2026,0,1);
+  t.mock.timers.enable({apis:['Date'],now});
+  const {provider,client,approve,exchange,options}=fixture(t);
+  const {db}=options;
+  const live=await exchange(await approve());
+  const [grant]=provider.grants('12');
+  const expiredGrant=await exchange(await approve('read','13'));
+  const expiredRefresh=await exchange(await approve('read','14'));
+  const revoked=await exchange(await approve('read','15'));
+  await provider.revokeToken(client,{token:revoked.refresh_token});
+  const code=await approve('read','16');
+  // Simulate the old NOT NULL expiry columns and the exact expiration boundary.
+  db.exec('CREATE TABLE dependent(grant_id TEXT REFERENCES oauth_grants(id) ON DELETE CASCADE)');
+  db.prepare('INSERT INTO dependent VALUES(?)').run(grant.id);
+  const deadline=now/1000+30*86400;
+  db.prepare('UPDATE oauth_grants SET expires=? WHERE code_hash IS NULL').run(deadline);
+  db.prepare("UPDATE oauth_tokens SET expires=? WHERE kind='refresh'").run(deadline);
+  db.prepare("UPDATE oauth_grants SET expires=? WHERE subject='13'").run(now/1000);
+  db.prepare(`UPDATE oauth_tokens SET expires=? WHERE kind='refresh' AND grant_id=(
+    SELECT id FROM oauth_grants WHERE subject='14')`).run(now/1000);
+  const restored=createProvider(options);
+  assert.deepEqual(restored.grants('12'),[grant]);
+  assert.equal((await restored.verifyAccessToken(live.access_token)).expiresAt,now/1000+900);
+  for (const tokens of [expiredGrant,expiredRefresh,revoked]) {
+    await assert.rejects(restored.exchangeRefreshToken(client,tokens.refresh_token),invalidGrant);
+  }
+  t.mock.timers.tick(90_000);
+  await assert.rejects(restored.exchangeAuthorizationCode(client,code,undefined,callback),invalidGrant);
   t.mock.timers.tick(30*86400_000);
-  await assert.rejects(provider.exchangeRefreshToken(client,renewed.refresh_token),invalidGrant);
+  for (const subject of ['13','14','15','16']) assert.deepEqual(restored.grants(subject),[]);
+  const next=await restored.exchangeRefreshToken(client,live.refresh_token);
+  assert.equal((await restored.verifyAccessToken(next.access_token)).extra.grantId,grant.id);
+  assert.equal(db.prepare('SELECT grant_id FROM dependent').get().grant_id,grant.id);
+  await restored.revokeToken(client,{token:next.refresh_token});
+  assert.deepEqual(db.prepare('SELECT * FROM dependent').all(),[]);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+test('refresh alone prunes old spent hashes while recent reuse still revokes the whole grant',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,0,1)});
+  const {provider,client,approve,exchange,options:{db}}=fixture(t);
+  const first=await exchange(await approve());
+  const next=await provider.exchangeRefreshToken(client,first.refresh_token);
+  const spentCount=()=>db.prepare("SELECT count(*) AS n FROM oauth_tokens WHERE kind='spent'").get().n;
+  assert.equal(spentCount(),1);
+  t.mock.timers.tick(30*86400_000);
+  const current=await provider.exchangeRefreshToken(client,next.refresh_token);
+  assert.equal(spentCount(),1);
+  await assert.rejects(provider.exchangeRefreshToken(client,first.refresh_token),invalidGrant);
+  assert.equal((await provider.verifyAccessToken(current.access_token)).extra.subject,'12');
+  t.mock.timers.tick(30*86400_000-1000);
+  await assert.rejects(provider.exchangeRefreshToken(client,next.refresh_token),invalidGrant);
+  await assert.rejects(provider.exchangeRefreshToken(client,current.refresh_token),invalidGrant);
+  assert.equal(spentCount(),0);
   assert.deepEqual(provider.grants('12'),[]);
 });

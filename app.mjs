@@ -6,6 +6,7 @@ import {clientRegistrationHandler} from '@modelcontextprotocol/sdk/server/auth/h
 import {createCanvasService} from './service.mjs';
 import {createProvider,validRedirectUri} from './oauth.mjs';
 import {createApprovals} from './approval.mjs';
+import {executeApproved} from './endpoint.mjs';
 import {join} from 'node:path';
 
 const prefix='/canvas-oauth';
@@ -14,7 +15,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
   if(!clientSecretKey || typeof site?.authenticate!=='function') throw Error('Site integration required');
   const provider=createProvider({origin,db,clientSecretKey});
   const active=a=>provider.active(a.subject,a.grantId,a.clientId);
-  const queue=createApprovals({origin,active});
+  const queue=createApprovals({origin,active,db,secret:clientSecretKey,execute:executeApproved});
   const base=origin+prefix,methods=['none','client_secret_post'];
   const metadata={
     issuer:origin+'/',authorization_endpoint:base+'/authorize',registration_endpoint:base+'/register',
@@ -53,7 +54,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
   app.use(prefix+'/revoke',revocationHandler({provider}));
   app.get(prefix+'/health',(_req,res)=>{
     db.prepare('SELECT 1 FROM oauth_config').get();
-    res.json({service:'yisama-canvas',version:'0.2.0',ok:true});
+    res.json({service:'yisama-canvas',version:'0.3.0',ok:true});
   });
   for(const route of ['','/manage','/consent','/confirm'])app.get(prefix+route,(_req,res)=>res.sendFile(join(web,'index.html'),{cacheControl:false}));
   for(const file of ['portal.js','portal.css'])app.get(prefix+'/'+file,(_req,res)=>res.sendFile(join(web,file),{cacheControl:false}));
@@ -81,18 +82,26 @@ export function createApp({origin,db,clientSecretKey,site}) {
       if(op==='manage')return res.json({account,grants:provider.grants(subject)});
       if(op==='revoke' && typeof id==='string')return res.json({revoked:provider.revokeGrant(subject,id)});
       if(op==='operation'){
-        const pending=queue.describe(subject,id);
+        const pending=queue.website(subject,id);
         if(!pending)return res.sendStatus(410);
-        pending.clientName=provider.grants(subject).find(g=>g.id===pending.grantId)?.clientName;
+        if(pending.grantId)pending.clientName=provider.grants(subject).find(g=>g.id===pending.grantId)?.clientName;
         return res.json({account,pending});
       }
       if(op==='decide'){
-        const status=await queue.decide(subject,id,allow,context);
-        return res.json({status});
+        if(typeof allow!=='boolean')return res.sendStatus(400);
+        const pending=queue.website(subject,id);
+        if(!pending)return res.sendStatus(410);
+        if(pending.status!=='pending')return res.status(409).json({error:'already_decided'});
+        await queue.decide(subject,id,allow,context);
+        const receipt=queue.website(subject,id);
+        return receipt?res.json(receipt):res.sendStatus(410);
       }
       return res.sendStatus(400);
     } catch(e) {
-      return res.sendStatus(e.message==='APPROVAL_UNAVAILABLE'?410:400);
+      if(e.message==='ACCOUNT_MISMATCH')return res.status(403).json({error:'account_mismatch'});
+      if(e.message==='APPROVAL_UNAVAILABLE')return res.sendStatus(410);
+      if(op==='operation'||op==='decide')return res.sendStatus(503);
+      return res.sendStatus(400);
     }
   });
   app.use((_req,res)=>res.sendStatus(404));

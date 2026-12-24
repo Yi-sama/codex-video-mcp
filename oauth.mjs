@@ -9,7 +9,9 @@ import {readScope,writeScope} from './endpoint.mjs';
 const now=()=>Math.floor(Date.now()/1000);
 const opaque=()=>randomBytes(32).toString('base64url');
 const digest=value=>createHash('sha256').update(typeof value==='string'?value:'').digest('hex');
-const flowLife=600, codeLife=90, accessLife=900, grantLife=30*86400;
+const flowLife=600, codeLife=90, accessLife=900, spentLife=30*86400;
+// Keep the existing NOT NULL integer timestamps and all grant IDs intact.
+const noExpiry=Number.MAX_SAFE_INTEGER;
 const loopback=new Set(['127.0.0.1','[::1]','localhost']);
 const allScopes=[readScope,writeScope];
 
@@ -100,6 +102,28 @@ export function createProvider({db,origin,clientSecretKey}) {
     }
   }
 
+  function pruneExpired(at) {
+    db.prepare('DELETE FROM oauth_flows WHERE expires<=?').run(at);
+    db.prepare('DELETE FROM oauth_grants WHERE expires<=?').run(at);
+    db.prepare('DELETE FROM oauth_tokens WHERE expires<=?').run(at);
+  }
+
+  // Upgrade live 30-day grants in place. Only an exchanged code with a current
+  // refresh token and a refresh-capable client can become a lasting binding.
+  transaction(at=>{
+    pruneExpired(at);
+    db.prepare(`UPDATE oauth_grants AS g SET expires=?
+      WHERE g.code_hash IS NULL AND g.expires>? AND g.expires<?
+        AND EXISTS (SELECT 1 FROM oauth_clients c, json_each(c.metadata,'$.grant_types') gt
+          WHERE c.id=g.client_id AND gt.value='refresh_token')
+        AND EXISTS (SELECT 1 FROM oauth_tokens t
+          WHERE t.grant_id=g.id AND t.kind='refresh' AND t.expires>?)`).run(noExpiry,at,noExpiry,at);
+    db.prepare(`UPDATE oauth_tokens AS t SET expires=?
+      WHERE t.kind='refresh' AND t.expires>? AND t.expires<?
+        AND EXISTS (SELECT 1 FROM oauth_grants g
+          WHERE g.id=t.grant_id AND g.code_hash IS NULL AND g.expires=?)`).run(noExpiry,at,noExpiry,noExpiry);
+  });
+
   // SDK client authentication compares a plaintext secret. Derive it on demand
   // with a separate, stable deployment key. Never store a secret in metadata.
   function clientInfo(metadata) {
@@ -175,9 +199,7 @@ export function createProvider({db,origin,clientSecretKey}) {
       }
       const flow=opaque();
       transaction(at=>{
-        db.prepare('DELETE FROM oauth_flows WHERE expires<=?').run(at);
-        db.prepare('DELETE FROM oauth_grants WHERE expires<=?').run(at);
-        db.prepare('DELETE FROM oauth_tokens WHERE expires<=?').run(at);
+        pruneExpired(at);
         db.prepare(`INSERT INTO oauth_flows(hash,client_id,redirect_uri,state,scope,challenge,expires)
                     VALUES(?,?,?,?,?,?,?)`)
           .run(digest(flow),client.client_id,redirectUri,state??null,scope,codeChallenge,at+flowLife);
@@ -222,7 +244,7 @@ export function createProvider({db,origin,clientSecretKey}) {
         const bound=redirectUri===undefined && client.redirect_uris.length===1 ?
           client.redirect_uris[0] : redirectUri;
         if (bound!==grant.redirect_uri) throw new InvalidGrantError('Incorrect redirect URI.');
-        grant.expires=at+(client.grant_types.includes('refresh_token')?grantLife:accessLife);
+        grant.expires=client.grant_types.includes('refresh_token')?noExpiry:at+accessLife;
         db.prepare('UPDATE oauth_grants SET code_hash=NULL,challenge=NULL,redirect_uri=NULL,expires=? WHERE id=?')
           .run(grant.expires,grant.id);
         return issue(client,grant,grant.scope,at);
@@ -242,8 +264,9 @@ export function createProvider({db,origin,clientSecretKey}) {
           return null;
         }
         const scope=scopes===undefined?grant.scope:checkScopes(scopes,grant.scope.split(' '));
-        db.prepare("UPDATE oauth_tokens SET kind='spent' WHERE hash=?").run(hash);
-        db.prepare("DELETE FROM oauth_tokens WHERE grant_id=? AND kind='access' AND expires<=?").run(grant.id,at);
+        // A client may refresh for years without starting another consent flow.
+        pruneExpired(at);
+        db.prepare("UPDATE oauth_tokens SET kind='spent',expires=? WHERE hash=?").run(at+spentLife,hash);
         return issue(client,grant,scope,at);
       });
       if (!tokens) throw new InvalidGrantError('Invalid or expired refresh token.');

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
@@ -12,13 +13,16 @@ const create = 'studio_v2_create_project', edit = 'studio_v2_edit_project';
 const writes = new Set([create, edit]);
 const resultTool = {
   name:'canvas_operation_result',
-  description:'Collect an operation the user approved on the official site. Send only the returned id. Never resubmit the original request.',
-  inputSchema:{type:'object',properties:{id:{type:'string',pattern:'^[A-Za-z0-9_-]{32}$'}},required:['id'],additionalProperties:false},
+  description:'Collect an operation by its original id. While waiting for user approval set waitSeconds to 20. Results last 24 hours after completion. Never repeat a save.',
+  inputSchema:{type:'object',properties:{id:{type:'string',pattern:'^[A-Za-z0-9_-]{32}$'},
+    waitSeconds:{type:'integer',minimum:0,maximum:25,default:0}},required:['id'],additionalProperties:false},
   annotations:{readOnlyHint:true,destructiveHint:false,openWorldHint:true}
 };
-const pendingHelp = ' Each request first returns pending, with a one-time approval URL and id. Show the user the clickable URL. '+
+const pendingHelp = ' Each request first returns pending, with a one-time approval URL and id. Show the clickable URL and the deadline in the user’s local time. '+
+  'Approval is valid for 24 hours. Results are available for another 24 hours after completion. '+
   'Only the user may visit it and decide. After confirmation call canvas_operation_result with the id, not the original tool. '+
-  'If it is still pending, wait for the user. Do not open approval links or approve through automation. '+
+  'After showing the link, call canvas_operation_result with waitSeconds=20 to collect the result if the user approves while you wait. '+
+  'If still pending, resume with the same id when the user returns. Do not open approval links or approve through automation. '+
   'On reconnect, pass the collected list/get approval id as readApprovalId to create/edit.';
 const instructions = 'Use the current cloud canvas account. List boards first, then get the exact board before editing it. ' +
   'Use the returned revision. Each read and save requires separate user approval. Never approve for the user. ' +
@@ -29,7 +33,7 @@ const publicCodes = new Set(['CONFIRMATION_REQUIRED','USER_DECLINED','REFRESH_RE
   'STUDIO_CONFLICT','SAVE_UNCERTAIN','NO_PERMISSION','INVALID_ARGUMENTS','PROJECT_NOT_FOUND','NODE_NOT_FOUND',
   'NODE_BUSY','INVALID_WORKSPACE','INVALID_FILE','UNSAFE_WORKSPACE','CYCLIC_REFERENCE','INVALID_REFERENCE',
   'WORKSPACE_TOO_LARGE','HISTORY_TOO_LARGE','OPERATION_IN_PROGRESS','UNSUPPORTED_NODE_TYPE','CANCELLED',
-  'APPROVAL_UNAVAILABLE','APPROVAL_LIMIT','OPERATION_UNCERTAIN','FRAME_LIMIT_EXCEEDED',
+  'APPROVAL_UNAVAILABLE','APPROVAL_EXPIRED','RESULT_EXPIRED','APPROVAL_LIMIT','OPERATION_UNCERTAIN','FRAME_LIMIT_EXCEEDED',
   'CONNECTION_NOT_FOUND','DUPLICATE_REFERENCE','UNKNOWN_REFERENCE','INVALID_HISTORY',
   'INVALID_SOURCE','FILE_CONFLICT','WORKSPACE_CONFLICT','REVISION_NOT_FOUND','UNKNOWN_TOOL']);
 const failure = e => ({ isError:true, content:[{type:'text', text:JSON.stringify({
@@ -69,17 +73,20 @@ async function executePlan(actor,{name,args,writing},workspace,signal,check) {
 }
 
 // Keep the client transport, credentials and browser identity out of the queue.
-function defer(actor,action,active) {
-  return async (context,signal)=>{
-    const check=()=>{
-      if (signal.aborted || !active(actor) || context.subject!==actor.subject) denied('NO_PERMISSION');
-    };
-    return executePlan(actor,action,context.workspace,signal,check).catch(failure);
+export async function executeApproved(actor,action,context,signal,active) {
+  const check=()=>{
+    if (signal.aborted || !active(actor) || context.subject!==actor.subject) denied('NO_PERMISSION');
   };
+  try {return await executePlan(actor,action,context.workspace,signal,check)}
+  catch(e) {
+    // A missing write receipt must never be shown as a definitive failure.
+    if(e.message==='SAVE_UNCERTAIN')throw e;
+    return failure(e);
+  }
 }
 
 function makeServer({actor, workspace, confirm, demo,approvals}) {
-  const server = new Server({name:'yisama-canvas',version:'0.2.0'}, {
+  const server = new Server({name:'yisama-canvas',version:'0.3.0'}, {
     capabilities:{tools:{}}, instructions:(demo ? 'Local simulation with synthetic data. ' : '') + instructions + (approvals?pendingHelp:''),
   });
   let view, busy = false;
@@ -105,8 +112,18 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
       };
       check();
       if (approvals && name===resultTool.name) {
-        if (!/^[a-zA-Z0-9_-]{32}$/.test(args.id) || Object.keys(args).length!==1) denied('INVALID_ARGUMENTS');
-        const {status,response}=approvals.queue.result(actor,args.id);
+        const {id,waitSeconds=0}=args;
+        if (typeof id!=='string'||!/^[a-zA-Z0-9_-]{32}$/.test(id) ||
+            Object.keys(args).some(k=>k!=='id'&&k!=='waitSeconds') ||
+            !Number.isInteger(waitSeconds)||waitSeconds<0||waitSeconds>25) denied('INVALID_ARGUMENTS');
+        const until=performance.now()+waitSeconds*1000;
+        let outcome=approvals.queue.result(actor,id);
+        while(['pending','running'].includes(outcome.status) && performance.now()<until) {
+          await delay(Math.min(750,until-performance.now()),undefined,{signal});
+          check();
+          outcome=approvals.queue.result(actor,id);
+        }
+        const {status,response}=outcome;
         if(status==='declined') denied('USER_DECLINED');
         if(status==='failed') denied('OPERATION_UNCERTAIN');
         if(status!=='completed') return reply({status,id:args.id});
@@ -126,10 +143,10 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
       }
       const action = {name,args:structuredClone(args),writing,...(name===edit && {title:view.title})};
       if(approvals) {
-        const ticket=approvals.queue.issue(actor,action,defer(actor,action,approvals.active));
-        if(writing)approvals.queue.readView(actor,view.approvalId,true);
+        const ticket=approvals.queue.issue(actor,action,writing?view.approvalId:undefined);
         view=undefined;
-        return reply({status:'pending',...ticket,message:'请本人在官网确认本次操作，再用 canvas_operation_result 取回结果。'});
+        return reply({status:'pending',...ticket,expiresAtISO:new Date(ticket.expiresAt).toISOString(),
+          message:'请本人在 24 小时内到官网确认本次操作。完成后另有 24 小时，用 canvas_operation_result 和原申请 ID 取回结果。'});
       }
       const accepted = await confirm({actor,action,signal,requestId,server});
       if (accepted !== true) denied('USER_DECLINED');
@@ -138,7 +155,7 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
       const result=await executePlan(actor,action,workspace,signal,check);
       if (!writing) view={kind:name,revision:result.structuredContent.revision,id:args.projectId,title:result.structuredContent.title};
       return result;
-    } catch (e) { return failure(e) }
+    } catch (e) { return failure(e.name==='AbortError'?Error('CANCELLED'):e) }
     finally { busy=false }
   });
   return server;
