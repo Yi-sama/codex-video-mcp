@@ -12,14 +12,45 @@ const origin='https://127.0.0.1', resource=origin+'/mcp';
 const scope='canvas:read canvas:write', subject='42';
 const list='studio_v2_list_projects', get='studio_v2_get_project';
 const create='studio_v2_create_project', edit='studio_v2_edit_project', result='canvas_operation_result';
+const quote='studio_v2_list_video_models';
+const selection={model:'demo::Clip A',seconds:10,quality:'720p',size:'9:16',videoMode:'文生视频'};
+
+function videoSource() {
+  const video={resolutions:['720p'],durations:[5,10],aspect_ratios:['16:9','9:16'],modes:['text']};
+  const model={id:selection.model,capabilities:['video'],parameters:{video}};
+  const prices=[{resolution:'720p',price_per_second:0.03}];
+  return {
+    catalog:{groups:[{id:'video',ratio:1,models:[model]}]},
+    pricing:{data:[{model_name:model.id,enable_groups:['video'],video_pricing:{currency:'USD',unit:'second',prices}}]},
+    site:{quota_display_type:'USD'}
+  };
+}
+
+function seedBoard(state,projectId) {
+  const board={id:projectId,title:'Storyboard',nodes:[{id:'clip',type:'video',metadata:{status:'idle'}}],connections:[]};
+  const book={version:2,active:projectId,projects:[board]};
+  const entry={id:'yisama-canvas-v2',version:1,book,files:[]};
+  state.revision=3;
+  state.manifest={version:1,canvas:{projects:[entry]},assets:null,imageLogs:[],videoLogs:[]};
+  state.classic={revision:0,manifest:null};
+}
 
 // Exercise OAuth and the SDK over loopback, with separate browser and direct adapters.
-async function fixture(t,{choice='write',legacy=false,plan}={}) {
+async function fixture(t,{choice='write',legacy=false,plan,catalog}={}) {
   const db=new DatabaseSync(':memory:');
   const siteToken=randomBytes(32).toString('base64url');
   const events=[], hooks={}, state={revision:0,manifest:null};
+  const videoCatalog=event=>async (actor,signal)=>{
+    assert.equal(actor.subject,subject);
+    assert.equal(actor.writable,choice==='write');
+    signal.throwIfAborted();
+    events.push(event);
+    await hooks.onCatalog?.();
+    return structuredClone(catalog);
+  };
   const directWorkspace={
     plan,
+    ...(catalog && {videoCatalog:videoCatalog('catalog')}),
     async read(actor,signal,action) {
       assert.equal(actor.subject,subject);
       signal.throwIfAborted();
@@ -43,6 +74,7 @@ async function fixture(t,{choice='write',legacy=false,plan}={}) {
   const site={directWorkspace,async authenticate(token) {
     assert.equal(token,siteToken);
     return {subject,name:'Tester',workspace:{plan,
+      ...(catalog && {videoCatalog:videoCatalog('confirmed-catalog'),write:directWorkspace.write}),
       async read(actor,signal,action){
         events.push('confirmed');
         await hooks.onRead?.(action);
@@ -65,13 +97,14 @@ async function fixture(t,{choice='write',legacy=false,plan}={}) {
   await once(listener,'listening');
   const base='http://127.0.0.1:'+listener.address().port;
   const request=(path,init)=>fetch(base+'/canvas-oauth/'+path,{...init,redirect:'manual'});
-  async function post(path,body,headers={}) {
+  async function post(path,body,headers={},expectedStatus) {
     const response=await request(path,{method:'POST',body:JSON.stringify(body),
       headers:{'Content-Type':'application/json',...headers}});
+    if(expectedStatus) return assert.equal(response.status,expectedStatus);
     assert.ok(response.ok,path+' '+(body.op??'')+' returned '+response.status);
     return response.json();
   }
-  const ui=body=>post('ui',{subject,...body},{Origin:origin,Authorization:'Bearer '+siteToken});
+  const ui=(body,expectedStatus)=>post('ui',{subject,...body},{Origin:origin,Authorization:'Bearer '+siteToken},expectedStatus);
   const redirect_uri=base+'/callback';
   const {client_id}=await post('register',{
     client_name:'Direct',redirect_uris:[redirect_uri],token_endpoint_auth_method:'none',
@@ -120,7 +153,7 @@ async function fixture(t,{choice='write',legacy=false,plan}={}) {
 
 test('direct access lists, creates, reads and edits without approval requests',async t=>{
   const {client,success,failure,events,receipts}=await fixture(t);
-  assert.equal(client.getServerVersion().version,'0.4.0');
+  assert.equal(client.getServerVersion().version,'0.5.0');
   assert.match(client.getInstructions(),/direct access/i);
   const {tools}=await client.listTools();
   assert.deepEqual(tools.map(tool=>tool.name).sort(),[list,get,create,edit,result].sort());
@@ -222,6 +255,105 @@ test('an adapter can provide its own planner while the server enforces read-befo
   await success(list);
   assert.equal((await success(create,args)).saved,true);
   assert.deepEqual(state.manifest,{boards:[args.title]});
+});
+
+async function videoFixture(t,legacy) {
+  const f=await fixture(t,{legacy,plan:homePlan,catalog:videoSource()});
+  // A classic-looking ID can belong to a real V2 canvas.
+  const projectId=legacy?'classic-existing':'board';
+  seedBoard(f.state,projectId);
+  async function run(name,args,error) {
+    if(legacy) {
+      const {status,id}=await f.success(name,args);
+      assert.equal(status,'pending');
+      const {pending}=await f.ui({op:'operation',id});
+      assert.equal(pending.action.name,name);
+      assert.equal(pending.action.writing,name===edit);
+      await f.ui({op:'decide',id,allow:true});
+      name=result;
+      args={id};
+    }
+    return error?f.failure(name,args,error):f.success(name,args);
+  }
+  return {...f,projectId,run};
+}
+
+for(const legacy of [false,true]) {
+  const mode=legacy?'confirmation':'direct',read=legacy?'confirmed':'read',catalog=legacy?'confirmed-catalog':'catalog';
+  test(`quoting preserves the prior board read for one verified video edit in ${mode} mode`,async t=>{
+    const {client,events,projectId,run,state,failure,receipts}=await videoFixture(t,legacy);
+    const {tools}=await client.listTools();
+    const priceTool=tools.find(tool=>tool.name===quote);
+    assert.equal(priceTool.annotations.readOnlyHint,true);
+    assert.equal(priceTool.annotations.destructiveHint,false);
+    const {revision}=await run(get,{projectId});
+    const before=structuredClone(state);
+    const prices=await run(quote,selection);
+    assert.equal(prices.total,1);
+    assert.deepEqual(prices.models[0].estimate,{...selection,referenceVideo:false,rate:'$0.03',total:'$0.30'});
+    assert.deepEqual(state,before);
+    assert.deepEqual(events,[read,catalog]);
+    const args={projectId,revision,edits:[
+      {op:'rename',title:'第一幕'},{op:'renameProject',title:'新项目'},{op:'update',nodeId:'clip',...selection}
+    ]};
+    const saved=await run(edit,args);
+    assert.equal(saved.saved,true);
+    assert.equal(saved.revision,revision+1);
+    assert.equal(saved.title,'第一幕');
+    assert.equal(saved.groupTitle,'新项目');
+    await failure(edit,args,'REFRESH_REQUIRED');
+    const updated=await run(get,{projectId});
+    assert.equal(updated.revision,saved.revision);
+    assert.equal(updated.title,saved.title);
+    assert.equal(updated.groupTitle,saved.groupTitle);
+    assert.equal(updated.nodes[0].status,'idle');
+    for(const [key,value] of Object.entries(selection)) assert.equal(updated.nodes[0][key],value);
+    assert.deepEqual(state.manifest.videoLogs,[]);
+    assert.doesNotMatch(JSON.stringify(state.manifest),/price_per_second|video_pricing/);
+    const after=structuredClone(state);
+    await run(edit,{projectId,revision:saved.revision,edits:[
+      {op:'rename',title:'不应保存'},{op:'update',nodeId:'clip',seconds:7}
+    ]},'INVALID_VIDEO_SETTINGS');
+    assert.deepEqual(state,after);
+    assert.deepEqual(events,[read,catalog,read,catalog,'write',read,read,catalog]);
+    assert.equal(receipts(),legacy?5:0);
+  });
+
+  test(`revoking during the video catalog check blocks saving in ${mode} mode`,async t=>{
+    const {client,events,grant,hooks,projectId,run,state,success,failure,ui}=await videoFixture(t,legacy);
+    const {revision}=await run(get,{projectId});
+    const before=structuredClone(state);
+    hooks.onCatalog=()=>ui({op:'revoke',id:grant.id});
+    const args={projectId,revision,edits:[{op:'update',nodeId:'clip',...selection}]};
+    if(legacy) {
+      const {id}=await success(edit,args);
+      // Revocation also removes the pending operation and its receipt.
+      await ui({op:'decide',id,allow:true},410);
+    } else await failure(edit,args,'NO_PERMISSION');
+    assert.deepEqual(state,before);
+    assert.deepEqual(events,[read,read,catalog]);
+    await assert.rejects(client.listTools(),{code:401});
+  });
+}
+
+test('read-only clients can get a video estimate without gaining write permission',async t=>{
+  const {client,events,success,failure}=await fixture(t,{choice:'read',catalog:videoSource()});
+  assert.deepEqual((await client.listTools()).tools.map(tool=>tool.name).sort(),[list,get,quote,result].sort());
+  assert.equal((await success(quote,selection)).models[0].estimate.total,'$0.30');
+  await failure(edit,{},'NO_PERMISSION');
+  assert.deepEqual(events,['catalog']);
+});
+
+test('adapters without a video catalog keep their original tools and cannot save unverified choices',async t=>{
+  const {client,events,state,success,failure}=await fixture(t);
+  assert.deepEqual((await client.listTools()).tools.map(tool=>tool.name).sort(),[list,get,create,edit,result].sort());
+  await failure(quote,selection,'UNKNOWN_TOOL');
+  const projectId='board';
+  seedBoard(state,projectId);
+  const {revision}=await success(get,{projectId});
+  await failure(edit,{projectId,revision,edits:[{op:'update',nodeId:'clip',...selection}]},'VIDEO_CATALOG_UNAVAILABLE');
+  assert.deepEqual(events,['read','read']);
+  assert.equal(state.revision,revision);
 });
 
 for (const legacy of [false,true]) {

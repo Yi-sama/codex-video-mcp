@@ -1,6 +1,6 @@
 # 无限画布 MCP
 
-在 Codex、Claude Code 等客户端中查看无限画布首页的云端项目。一次授权后，应用可在你选择的范围内直接读取画布、新建项目或保存修改，无需逐次到官网确认。旧版项目可直接查看，导入新版后可编辑。连接官网服务无需安装无限助手或下载本仓库。
+在 Codex、Claude Code 等客户端中查看云端画布，查询当前账号可用的视频模型和报价。允许编辑后，还能新建项目、重命名项目和画布，或保存视频草稿参数。旧版项目可直接查看，导入新版后可编辑。连接官网服务无需安装无限助手或下载本仓库。
 
 **远程地址**　`https://api.yisama.asia/mcp` · Streamable HTTP · OAuth 2.1 + PKCE
 
@@ -31,7 +31,7 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 ### 一次授权
 
 1. 在官网核对当前账号、应用名和回调地址。只允许你信任的应用连接。
-2. 默认只读，应用可读取画布结构、正文和提示词。需要编辑时，勾选「允许新建和编辑」。选择读写后，应用可以直接保存到云端。
+2. 默认只读，应用可读取画布结构、正文、提示词和视频参数，也可查询视频报价。勾选「允许新建和编辑」后，应用可以直接保存到云端。
 3. 点击「允许只读访问」或「允许读写访问」，返回客户端，试着说「用 yisama-cloud 列出我首页的项目和各项目下的画布」。
 
 **已经绑定过的应用**可在[授权管理](https://api.yisama.asia/canvas-oauth/manage)查看当前模式。若显示「逐次确认」，点击「改为一次授权」即可对后续操作生效。只读权限保持只读，已提交的申请仍需单独处理。若要增加写入权限，请在客户端重新发起授权并选择读写。
@@ -49,9 +49,10 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 | 名称 | 用途 | 授权范围 |
 | --- | --- | --- |
 | `studio_v2_list_projects` | 分页列出首页项目、每个项目下的画布及工作区版本 | 只读 |
-| `studio_v2_get_project` | 读取一张画布的节点和连线。设置 `includeText: true` 才返回经处理的正文和提示词摘要 | 只读 |
+| `studio_v2_get_project` | 读取画布名、所属项目名、节点、连线和新版画布已保存的视频参数。设置 `includeText: true` 才返回经处理的正文和提示词摘要 | 只读 |
+| `studio_v2_list_video_models` | 按账号列出可用视频模型、参数选项和报价，可指定模型或参数筛选 | 只读 |
 | `studio_v2_create_project` | 新建一个包含一张同名空白画布的新版项目 | 读写 |
-| `studio_v2_edit_project` | 修改指定新版画布的节点、文本和连线 | 读写 |
+| `studio_v2_edit_project` | 修改新版画布的节点、文本、连线和视频参数，重命名画布或所属项目 | 读写 |
 | `canvas_operation_result` | 仅用于按原申请 `id` 查询或领取逐次确认的结果 | 与原申请相同 |
 
 ### 一次授权后的调用顺序
@@ -61,6 +62,34 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 - 新建前，先调用 `studio_v2_list_projects`，将返回的 `revision` 传给 `studio_v2_create_project`。
 - 每次编辑前，在同一连接中调用 `studio_v2_get_project` 读取目标画布，将同一 `projectId` 和本次读取的 `revision` 传给 `studio_v2_edit_project`。
 - 重连、从逐次确认切换为一次授权或遇到版本冲突后，先重新读取。一次授权模式不接受 `readApprovalId`。保存状态不明确时，先核对云端内容，避免重复写入。
+
+### 查询报价、保存草稿并回读
+
+以下示例使用虚构的编号和模型名。调用时用实际返回值替换。查询和保存草稿都不会提交生成任务或扣费。
+
+1. 调用 `studio_v2_list_video_models`，传入 `{"videoMode":"文生视频","size":"9:16","seconds":5}`。从 `models[]` 选择一个模型，核对 `estimate` 中的参数和预估总价 `total`。没有匹配项时可用 `{}` 查看全部选项，按 `offset` 翻页，每页最多 32 个。
+2. 调用 `studio_v2_list_projects` 选择新版画布，再用 `studio_v2_get_project` 读取 `{"projectId":"board-demo"}`。假设返回的 `revision` 为 12。
+3. 调用 `studio_v2_edit_project`，将报价中的完整模型编号和参数填入视频节点。示例同时修改所属项目名（`renameProject`）和当前画布名（`rename`）。无需改名时删去对应操作。
+
+```json
+{
+  "projectId": "board-demo",
+  "revision": 12,
+  "edits": [
+    { "op": "renameProject", "title": "海岸短片" },
+    { "op": "rename", "title": "第一幕" },
+    {
+      "op": "create", "type": "video", "ref": "clip",
+      "prompt": "镜头沿潮线缓慢推进", "model": "demo::coast",
+      "quality": "720p", "size": "9:16", "videoMode": "文生视频", "seconds": 5
+    }
+  ]
+}
+```
+
+4. 保存成功后，再用相同的 `projectId` 调用 `studio_v2_get_project`。核对 `groupTitle`、`title`，按保存结果的 `created[].id` 在 `nodes[]` 中查看视频参数。修改已有视频时可用 `{"op":"update","nodeId":"clip-demo","seconds":5}`，并传入最新读取的版本号。
+
+模型的 `qualities`、`sizes`、`modes`、`durations` 分别对应分辨率、画幅、模式和时长。若 `omitDuration` 为真，省略 `seconds`。报价按 `unit` 显示每秒或每次单价，实际费用以官网结算为准。用视频作参考时，在报价查询中加 `"referenceVideo":true`，模式选「全能参考」。若 `estimate.total` 为 `null`，还需在 `subtotal` 上加上参考视频输入秒数乘以 `extraPerInputSecond`。只把可选参数写入节点，报价和 `referenceVideo` 不属于编辑字段。
 
 ### 仍使用逐次确认的应用
 
@@ -100,12 +129,15 @@ npm run demo
 | 方法和路径 | 用途 |
 | --- | --- |
 | `GET /api/video-studio/storage/workspace` | 读取旧版工作区 |
+| `GET /api/video-studio/catalog` | 读取当前账号可用的模型、分组倍率和参数 |
 | `GET /api/video-studio/storage/canvas-v2` | 读取新版工作区 |
 | `PUT /api/video-studio/storage/canvas-v2` | 保存新版工作区 |
 
 MCP 服务通过 `X-Canvas-Subject` 传递已授权的账号标识，通过 `X-Canvas-Scope` 传递本次操作所需的权限（读取为 `read`，写入为 `write`）。后端须逐次核验账号可用性和相应权限。使用目录与套接字权限将连接方限制为 MCP 服务进程。禁止向公网暴露私有接口，也不得将这两个请求头用作公网身份凭据。
 
-成功时返回 HTTP 200 和 JSON，包含 `success: true`、`data.revision` 及 `data.manifest`。保存时须校验请求中的 `baseRevision`，若与当前版本冲突则返回 HTTP 409。保存成功后返回递增的版本号和实际保存的完整 `manifest`。
+工作区接口成功时返回 HTTP 200 和 JSON，包含 `success: true`、`data.revision` 及 `data.manifest`。保存时须校验请求中的 `baseRevision`，若与当前版本冲突则返回 HTTP 409。保存成功后返回递增的版本号和实际保存的完整 `manifest`。
+
+升级到 0.5.0 时，私有套接字和 Studio 会话服务都需支持 `GET /api/video-studio/catalog`，对同一账号返回一致的 `{"success":true,"data":{"groups":[...]}}`。每组提供 `id`、`ratio` 和 `models`。另需提供公开的 `GET /api/pricing` 和 `GET /api/status`，用于匹配价表和显示币种。模型权限以账号目录为准。查询报价和校验视频参数只读取目录与价格信息，无需接入付费生成接口。
 
 服务只监听 `127.0.0.1`。反向代理需保留官网 Host、Authorization 和 MCP 会话头，将以下路径转发到监听端口，并关闭响应缓冲、缓存和自动重试。避免记录授权参数、确认链接和请求正文。
 

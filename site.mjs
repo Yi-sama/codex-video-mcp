@@ -4,12 +4,13 @@ import {homePlan} from './lib/home.mjs';
 
 const v2='/api/video-studio/storage/canvas-v2';
 const classic='/api/video-studio/storage/workspace';
+const catalogPath='/api/video-studio/catalog';
 
 // Only use an OS-protected local socket. Never accept the socket path, account
 // selector, headers or upstream URL from the connected MCP client.
 function delegate(socketPath,actor,path,{method,headers,body,signal}) {
   if (!/^[1-9]\d{0,15}$/.test(actor.subject) || !Number.isSafeInteger(Number(actor.subject)) ||
-      !actor.grantId || !actor.clientId || (path!==v2 && path!==classic) ||
+      !actor.grantId || !actor.clientId || ![v2,classic,catalogPath].includes(path) ||
       (method!=='GET' && !(method==='PUT' && path===v2 && actor.writable))) throw Error('NO_PERMISSION');
   signal.throwIfAborted();
   return new Promise((resolve,reject)=>{
@@ -34,9 +35,32 @@ function delegate(socketPath,actor,path,{method,headers,body,signal}) {
   });
 }
 
-function homeWorkspace(send) {
+function homeWorkspace(send,publicRead) {
   const workspace=createStudioWorkspace(send);
   return {...workspace,plan:homePlan,
+    async videoCatalog(actor,signal) {
+      signal.throwIfAborted();
+      const options={method:'GET',headers:{Accept:'application/json'},
+        signal,redirect:'error',cache:'no-store'};
+      async function read(response,privateSource=false) {
+        const res=await response;
+        if(!res.ok)throw Error(privateSource && res.status===403?'NO_PERMISSION':'VIDEO_CATALOG_UNAVAILABLE');
+        const result=await res.json();
+        if(result?.success!==true || result.data==null)throw Error('VIDEO_CATALOG_UNAVAILABLE');
+        return result.data;
+      }
+      try {
+        // Account eligibility is private. The public price card and currency
+        // never receive a browser identity, OAuth token or delegated headers.
+        const catalog=await read(send(actor,catalogPath,options),true);
+        const [data,site]=await Promise.all(['/api/pricing','/api/status'].map(path=>read(publicRead(path,options))));
+        return {catalog,pricing:{data},site};
+      } catch(e) {
+        signal.throwIfAborted();
+        if(e.message==='NO_PERMISSION')throw e;
+        throw Error('VIDEO_CATALOG_UNAVAILABLE');
+      }
+    },
     async read(actor,signal,{name,args}={}) {
       const current=await workspace.read(actor,signal);
       if(name!=='studio_v2_list_projects' && !args?.projectId?.startsWith('classic-'))return current;
@@ -56,8 +80,9 @@ export function studioSite({origin,contextPort,storagePort,delegationSocket},req
   const identityUrl='http://127.0.0.1:'+contextPort;
   const storageUrl='http://127.0.0.1:'+storagePort;
   const host=new URL(origin).host;
+  const publicRead=(path,options)=>request(identityUrl+path,{...options,headers:{Accept:'application/json',Host:host}});
   return {
-    directWorkspace:delegationSocket?homeWorkspace((...args)=>delegate(delegationSocket,...args)):undefined,
+    directWorkspace:delegationSocket?homeWorkspace((...args)=>delegate(delegationSocket,...args),publicRead):undefined,
     async authenticate(bearer,signal) {
       const authorization='Bearer '+bearer;
       const response=await request(identityUrl+'/api/video-studio/context',{
@@ -71,11 +96,11 @@ export function studioSite({origin,contextPort,storagePort,delegationSocket},req
       const subject=String(data.user_id);
       // Existing per-operation approvals use the current browser identity only.
       const workspace=homeWorkspace((actor,path,options)=>{
-        if(actor.subject!==subject || (path!==v2 && !(path===classic && options.method==='GET')))throw Error('NO_PERMISSION');
+        if(actor.subject!==subject || (path!==v2 && !([classic,catalogPath].includes(path) && options.method==='GET')))throw Error('NO_PERMISSION');
         return request((path===v2?storageUrl:identityUrl)+path,{
           ...options,headers:{...options.headers,Authorization:authorization,Host:host}
         });
-      });
+      },publicRead);
       return {subject,name:data.username,workspace};
     }
   };

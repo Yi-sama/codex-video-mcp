@@ -105,8 +105,8 @@ function start(){
   panel.replaceChildren(title('连接无限画布'),el('p','在支持远程 MCP 和 OAuth 的客户端中添加以下地址。'),
     el('div',connect,'detail'),group('buttons',copy),el('h2','首次连接'),
     el('p','在客户端选择登录，回到官网核对应用和账号。默认只读，也可以按需允许新建和编辑。支持自动续期的客户端绑定长期有效，可随时在授权管理中解除。'),
-    el('h2','使用画布'),el('p','一次授权后，应用可以在授权范围内直接操作，无需逐次确认。试试对客户端说「列出我首页的项目和各项目下的画布」。'),
-    el('p','旧版项目只读。如需编辑，请先在官网打开项目并导入新版，再让客户端重新列出项目。'),
+    el('h2','使用画布'),el('p','一次授权后，应用可以在授权范围内直接操作，无需逐次确认。试试对客户端说「列出我首页的项目和各项目下的画布」或「查询支持 5 秒竖屏的视频模型和报价」。'),
+    el('p','允许编辑后，应用可调整视频参数、重命名项目和画布。旧版项目只读。如需编辑，请先在官网打开项目并导入新版，再让客户端重新列出项目。'),
     el('p','已绑定的应用如果仍需逐次确认，可在「授权管理」中改为一次授权。'),
     el('small','无需安装无限助手。此版本不支持查询余额或提交付费生成。'));
 }
@@ -131,8 +131,8 @@ function consent({account,pending}){
   panel.replaceChildren(identity(account),title('允许应用连接画布？'),
     el('div',pending.clientName,'detail'),el('small','回调地址　'+callback.origin+callback.pathname),
     el('small','应用名称由客户端提供。仅在你刚发起连接时继续。'),
-    permission('读取画布','可查看首页项目和画布的节点、连线、正文和提示词，包含旧版项目。',read));
-  if(canWrite)panel.append(permission('允许新建和编辑','可新建项目，修改新版画布的节点、提示词和连线，直接保存到云端。旧版项目只读。',write));
+    permission('读取画布和视频报价','可查看首页项目、画布节点、连线、正文和提示词，包含旧版项目。可读取视频参数，查询当前账号可用的视频模型和报价。',read));
+  if(canWrite)panel.append(permission('允许新建和编辑','可新建项目、重命名项目和画布，修改节点、提示词、连线和视频参数，直接保存到云端。旧版项目只读。',write));
   const grant=button('允许只读访问',()=>choose(canWrite&&write.checked?'write':'read'),'primary');
   write.addEventListener('change',()=>{grant.textContent=write.checked?'允许读写访问':'允许只读访问'});
   panel.append(el('p','一次授权后，应用可直接使用所选权限，无需逐次确认。支持自动续期的客户端绑定长期有效，可随时在授权管理中解除。'),
@@ -146,7 +146,7 @@ function management({account,grants}){
     panel.append(el('p','当前账号还没有已授权的应用。'),link('查看接入说明',api,'primary'));return;
   }
   panel.append(el('p','支持自动续期的客户端绑定长期有效，可随时解除。解除后，该应用将无法访问画布或领取结果，待确认的申请也会失效。其他应用不受影响。'),
-    el('small','所有应用均无法查询余额或提交付费生成任务。'));
+    el('small','只读可查询视频模型和报价。读写还可修改视频参数、重命名项目和画布。所有应用均无法查询余额或提交付费生成任务。'));
   for(const g of grants) {
     const writing=g.scopes.includes('canvas:write'),direct=g.mode==='direct';
     const info=group('',el('b',g.clientName),
@@ -155,7 +155,7 @@ function management({account,grants}){
     const actions=group('actions');
     if(g.mode==='confirm'){
       const access=writing?'、新建项目并将修改保存到云端。旧版项目只读。':'，仍无法新建或修改画布。';
-      info.append(el('small','切换后，应用可直接读取画布（含正文和提示词）'+access+'后续操作无需逐次确认。已提交的申请仍需单独处理。'));
+      info.append(el('small','切换后，应用可直接读取画布（含正文和提示词）、查询视频报价'+access+'后续操作无需逐次确认。已提交的申请仍需单独处理。'));
       actions.append(button('改为一次授权',async()=>{
         await ui({op:'enableDirect',id:g.id,subject:account.subject,mode:'direct'});
         await load();
@@ -193,7 +193,8 @@ function operation({account,pending}){
   if(pending.status!=='pending')return operationStatus(account,pending);
   const {name,args,writing,title:board}=pending.action;
   const actions={
-    studio_v2_list_projects:'读取首页项目和画布列表',studio_v2_get_project:args.includeText?'读取画布及正文和提示词':'读取画布结构',
+    studio_v2_list_projects:'读取首页项目和画布列表',studio_v2_get_project:args.includeText?'读取画布、视频参数、正文和提示词':'读取画布结构和视频参数',
+    studio_v2_list_video_models:'查询视频模型和报价',
     studio_v2_create_project:'新建云画布',studio_v2_edit_project:'保存画布修改'
   };
   const decide=async allow=>{
@@ -206,14 +207,22 @@ function operation({account,pending}){
     if((result.status==='completed' || result.status==='error') && !result.expiresAt)return load();
     operationStatus(account,{writing,clientName:pending.clientName,...result});
   };
+  const quote=name==='studio_v2_list_video_models';
   const summary=[pending.clientName,board||args.title,args.projectId&&('画布编号 '+args.projectId),
-    args.edits&&('共 '+args.edits.length+' 项修改')].filter(Boolean).join('\n');
+    quote&&[args.model||'当前账号可用的视频模型',args.videoMode,args.quality,args.size,args.seconds&&args.seconds+' 秒',
+      args.referenceVideo&&'含参考视频'].filter(Boolean).join(' · '),
+    args.edits&&('共 '+args.edits.length+' 项修改'),
+    args.edits?.some(e=>e.op==='renameProject')&&'重命名所属项目',
+    args.edits?.some(e=>e.op==='rename')&&'重命名当前画布',
+    args.edits?.some(e=>['model','quality','size','seconds','videoMode'].some(key=>Object.hasOwn(e,key)))&&'设置视频参数'
+  ].filter(Boolean).join('\n');
   panel.replaceChildren(identity(account),title(actions[name]),el('div',summary,'detail'),
     el('small','请在 '+deadline(pending.expiresAt)+' 前确认。确认链接有效期为 24 小时，仅可使用一次。'));
   const details=el('details');
   details.open=writing;
   details.append(el('summary','查看完整请求'),el('pre',JSON.stringify(args,null,2),'detail'));
-  panel.append(details,el('p',writing?'本次修改会同步到云端，不会触发生成。':'仅向此次申请的应用返回所请求的数据。'),
+  panel.append(details,el('p',writing?'本次修改会同步到云端，不会触发生成。':quote?
+    '仅向此次申请的应用返回匹配的视频模型、可选参数和预估费用。不会生成视频或扣费。':'仅向此次申请的应用返回所请求的数据。'),
     group('buttons',button('拒绝',()=>decide(false)),button(writing?'确认保存到云端':'允许本次读取',()=>decide(true),'primary')),
     el('small','如需免去后续确认，可在「授权管理」中改为一次授权。本次申请仍需单独处理。','hint'));
 }

@@ -207,3 +207,102 @@ test('a failed classic socket read rejects the entire direct home request',async
   await assert.rejects(workspace.read(delegated,signal,list),{message:'CANVAS_UNAVAILABLE'});
   assert.deepEqual(calls.map(c=>c.path),[v2Path,classicPath]);
 });
+
+const catalogPath='/api/video-studio/catalog',pricingPath='/api/pricing',statusPath='/api/status';
+const videoSource={
+  catalog:{groups:[{id:'video',ratio:1,models:[{id:'sample-video',capabilities:['video']}]}]},
+  pricing:{data:[{model_name:'sample-video',enable_groups:['video']}]},
+  site:{quota_display_type:'CNY',usd_exchange_rate:7}
+};
+
+// Only the delegated request crosses a real local pipe. Stub every fetch,
+// including both anonymous endpoints and the legacy identity service.
+async function videoSite(t,direct) {
+  const calls=[],pipe=[],signal=AbortSignal.timeout(5000);
+  const routes=new Map([
+    ['/api/video-studio/context',()=>ok(user)],
+    [catalogPath,()=>ok(videoSource.catalog)],
+    [pricingPath,()=>Response.json({success:true,...videoSource.pricing,unrelated:'omit'})],
+    [statusPath,()=>ok(videoSource.site)]
+  ]);
+  const config={origin:'https://canvas.example',contextPort:4101,storagePort:4102};
+  if(direct) {
+    const name='canvas-video-'+randomUUID();
+    config.delegationSocket=process.platform==='win32'?'\\\\.\\pipe\\'+name:join(tmpdir(),name+'.sock');
+    const server=createServer(async (req,res)=>{
+      let body='';
+      for await (const chunk of req)body+=chunk;
+      pipe.push({path:req.url,method:req.method,headers:req.headers,body});
+      const response=routes.get(req.url)?.()??failure(404);
+      res.writeHead(response.status,{'Content-Type':'application/json'});
+      res.end(await response.text());
+    });
+    server.listen(config.delegationSocket);
+    await once(server,'listening');
+    t.after(()=>new Promise(done=>{server.close(done);server.closeAllConnections()}));
+  }
+  const site=studioSite(config,async (url,options)=>{
+    calls.push({url,...options});
+    return routes.get(new URL(url).pathname)?.()??failure(404);
+  });
+  const workspace=direct?site.directWorkspace:(await site.authenticate('sample-session',signal)).workspace;
+  const reader={...(direct?delegated:actor),writable:false};
+  return {calls,pipe,signal,routes,read:(fields={},s=signal)=>workspace.videoCatalog({...reader,...fields},s)};
+}
+
+for(const direct of [true,false]) {
+  const mode=direct?'delegated':'confirmed';
+  test(mode+' video catalog joins account models with anonymous rates and currency only',async t=>{
+    const {calls,pipe,signal,read}=await videoSite(t,direct);
+    const denied={message:'NO_PERMISSION'};
+    if(direct) {
+      for(const invalid of [{subject:'0'},{clientId:''},{grantId:''}])await assert.rejects(read(invalid),denied);
+    } else await assert.rejects(read({subject:'43'}),denied);
+    await assert.rejects(read({},AbortSignal.abort()),{name:'AbortError'});
+    assert.equal(calls.length,direct?0:1);
+    assert.equal(pipe.length,0);
+    assert.deepEqual(await read(),videoSource);
+    assert.equal(pipe.length,direct?1:0);
+    if(direct) {
+      const {path,method,headers,body}=pipe[0];
+      assert.deepEqual([path,method,body],[catalogPath,'GET','']);
+      assert.equal(headers.accept,'application/json');
+      assert.equal(headers['x-canvas-subject'],'42');
+      assert.equal(headers['x-canvas-scope'],'read');
+      assert.doesNotMatch(JSON.stringify(headers),/authorization|cookie|test-client|test-grant|sample-session/i);
+    }
+    const paths=direct?[]:['/api/video-studio/context',catalogPath];
+    assert.deepEqual(calls.map(c=>new URL(c.url).pathname).sort(),[...paths,pricingPath,statusPath].sort());
+    for(const call of calls) {
+      const path=new URL(call.url).pathname;
+      assert.equal(call.url,'http://127.0.0.1:4101'+path);
+      assert.equal(call.signal,signal);
+      assert.equal(call.method??'GET','GET');
+      assert.equal(call.body,undefined);
+      assert.equal(call.redirect,'error');
+      assert.equal(call.cache,'no-store');
+      assert.deepEqual(call.headers,{Accept:'application/json',Host:'canvas.example',
+        ...(paths.includes(path)&&{Authorization:'Bearer sample-session'})});
+    }
+  });
+
+  test(mode+' catalog rejects partial or stale results and distinguishes account denial from public failures',async t=>{
+    const {read,routes,calls}=await videoSite(t,direct);
+    assert.deepEqual(await read(),videoSource);
+    const countPublic=()=>calls.filter(c=>[pricingPath,statusPath].includes(new URL(c.url).pathname)).length;
+    for(const path of [catalogPath,pricingPath,statusPath]) {
+      const normal=routes.get(path);
+      for(const response of [failure(403),failure(503),ok(null),new Response('bad JSON'),
+        Response.json({success:false,data:videoSource.catalog})]) {
+        routes.set(path,()=>response);
+        const before=countPublic();
+        const denied=path===catalogPath&&response.status===403;
+        await assert.rejects(read(),{message:denied?'NO_PERMISSION':'VIDEO_CATALOG_UNAVAILABLE'});
+        if(path===catalogPath)assert.equal(countPublic(),before);
+      }
+      routes.set(path,normal);
+    }
+    routes.set(pricingPath,()=>{throw Error('private upstream detail')});
+    await assert.rejects(read(),{message:'VIDEO_CATALOG_UNAVAILABLE'});
+  });
+}

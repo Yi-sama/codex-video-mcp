@@ -95,6 +95,39 @@ test('a decision without a result deadline looks it up without repeating the req
   assert.deepEqual(calls.map(c=>c.op),['operation','decide','operation']);
 });
 
+test('legacy price requests show the query, need read consent only and never suggest generation',async()=>{
+  const args={model:'demo::vertical',videoMode:'全能参考',quality:'720p',size:'9:16',seconds:5,referenceVideo:true};
+  const action={name:'studio_v2_list_video_models',writing:false,args};
+  const {panel,calls,buttons,click}=await portal([{account,pending:{...pending.pending,action}},
+    {status:'completed',writing:false,expiresAt}]);
+  assert.equal(panel.querySelectorAll('h1')[0].textContent,'查询视频模型和报价');
+  assert.match(panel.text,/demo::vertical · 全能参考 · 720p · 9:16 · 5 秒 · 含参考视频/);
+  assert.match(panel.text,/可选参数和预估费用.*不会生成视频或扣费/);
+  assert.equal(panel.querySelectorAll('details')[0].open,false);
+  assert.deepEqual(buttons().map(b=>b.textContent),['拒绝','允许本次读取']);
+  await click('允许本次读取');
+  assert.deepEqual(calls,[{op:'operation',id:'request'},{op:'decide',id:'request',allow:true,subject:'42'}]);
+  assert.match(panel.text,/读取已完成/);
+  assert.doesNotMatch(panel.text,/demo::vertical|已保存到云端/);
+});
+
+test('legacy confirmation distinguishes saved parameters, board and project renames',async()=>{
+  const board={projectId:'board'};
+  const preview=async action=>(await portal([{account,pending:{...pending.pending,action}}])).panel;
+  const read=await preview({name:'studio_v2_get_project',writing:false,args:board});
+  assert.match(read.text,/读取画布结构和视频参数/);
+  assert.doesNotMatch(read.text,/正文和提示词|设置视频参数/);
+  const edit=edits=>preview({name:'studio_v2_edit_project',writing:true,args:{...board,revision:3,edits}});
+  const rename={op:'rename',title:'第一幕'};
+  const single=await edit([rename]);
+  assert.match(single.text,/重命名当前画布/);
+  assert.doesNotMatch(single.text,/重命名所属项目|设置视频参数/);
+  const mixed=await edit([{op:'renameProject',title:'短片'},rename,{op:'update',nodeId:'clip',seconds:5}]);
+  assert.match(mixed.text,/共 3 项修改\n重命名所属项目\n重命名当前画布\n设置视频参数/);
+  assert.equal(mixed.querySelectorAll('details')[0].open,true);
+  assert.match(mixed.text,/短片.*第一幕.*"seconds": 5.*不会触发生成.*确认保存到云端/s);
+});
+
 test('a stale page closed by revocation cannot offer another decision',async()=>{
   const {panel,buttons,calls,click}=await portal([pending,new Response('Gone',{status:410})]);
   await click('确认保存到云端');
@@ -124,6 +157,7 @@ test('connection guide explains direct access and where to update existing grant
   const {panel,calls}=await portal([],'');
   assert.match(panel.text,/绑定长期有效.*随时.*解除.*一次授权.*无需逐次确认.*授权管理.*改为一次授权/);
   assert.match(panel.text,/首页的项目.*旧版项目只读.*官网打开项目并导入新版.*重新列出项目/);
+  assert.match(panel.text,/视频模型和报价.*调整视频参数.*重命名项目和画布/);
   assert.doesNotMatch(panel.text,/每次读取和保存都需要/);
   assert.deepEqual(calls,[]);
 });
@@ -137,16 +171,17 @@ test('new consent describes direct access, defaults to read, and requires an exp
     const redirect=redirectUri+(choice==='deny'?'?error=access_denied':'?code=mock');
     const {panel,calls,click,redirects}=await portal([{account,pending:{...app,redirectUri}},{redirect}],'/consent?flow=mock');
     assert.match(panel.text,/正文和提示词.*一次授权.*无需逐次确认.*绑定长期有效.*随时.*解除.*无法查询余额或提交付费/);
+    assert.match(panel.text,/读取视频参数.*当前账号可用的视频模型和报价/);
     assert.deepEqual(calls,[{op:'describe',flow:'mock'}]);
     const [read,write]=panel.querySelectorAll('input');
     assert.ok(read.checked&&read.disabled);
     assert.match(panel.text,/允许只读访问/);
     if(app===client){
       assert.equal(write,undefined);
-      assert.doesNotMatch(panel.text,/允许新建和编辑|读写访问/);
+      assert.doesNotMatch(panel.text,/允许新建和编辑|重命名|读写访问/);
     }else{
       assert.ok(!write.checked);
-      assert.match(panel.text,/允许新建和编辑.*直接保存到云端.*旧版项目只读/);
+      assert.match(panel.text,/允许新建和编辑.*重命名项目和画布.*视频参数.*直接保存到云端.*旧版项目只读/);
     }
     if(choice==='write'){
       write.checked=true;

@@ -56,7 +56,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
   app.use(prefix+'/revoke',revocationHandler({provider}));
   app.get(prefix+'/health',(_req,res)=>{
     db.prepare('SELECT 1 FROM oauth_config').get();
-    res.json({service:'yisama-canvas',version:'0.4.0',ok:true});
+    res.json({service:'yisama-canvas',version:'0.5.0',ok:true});
   });
   for(const route of ['','/manage','/consent','/confirm'])app.get(prefix+route,(_req,res)=>res.sendFile(join(web,'index.html'),{cacheControl:false}));
   for(const file of ['portal.js','portal.css'])app.get(prefix+'/'+file,(_req,res)=>res.sendFile(join(web,file),{cacheControl:false}));
