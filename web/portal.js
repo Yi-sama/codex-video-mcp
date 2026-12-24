@@ -159,57 +159,63 @@ function consent({account,pending,generationAvailable}){
     el('small',canGenerate?'应用无法查询余额。只有单独勾选付费生成，应用才能提交生成任务。':'应用无法查询余额或提交付费生成任务。'),
     group('buttons',button('拒绝',()=>choose('deny')),grant));
 }
-function management(data){
+function paymentRow(data,g,restoreFocus){
+  const on=g.generation===true;
+  const setGeneration=async allow=>{
+    await ui({op:'setGeneration',id:g.id,subject:data.account.subject,allow});
+    management(await ui({op:'manage'}),g.id);
+  };
+  const toggle=button(on?'关闭付费生成':'开通付费生成',()=>{
+    if(on)return setGeneration(false);
+    const cancel=button('取消',()=>management(data,g.id));
+    panel.replaceChildren(identity(data.account),title('为此应用开通付费生成？'),
+      group('detail',el('b',g.clientName),el('small','应用编号 '+g.clientId)),
+      el('p','应用可直接生成图片和视频，费用从账号余额扣除，无需逐次确认。可随时关闭。'),
+      group('buttons',cancel,button('确认开通付费生成',()=>setGeneration(true),'primary')));
+    cancel.focus();
+  },'payment-switch');
+  toggle.setAttribute('role','switch');
+  toggle.setAttribute('aria-label',g.clientName+' 付费生成');
+  toggle.setAttribute('aria-checked',String(on));
+  const row=group('permission-setting',
+    group('setting-copy',el('b','付费生成'),el('small','生成图片或视频时，费用从账号余额扣除。')),
+    group('switch-control',el('span',on?'已开通':'未开通'),toggle));
+  if(restoreFocus)queueMicrotask(()=>toggle.focus());
+  return row;
+}
+function management(data,focusGrant){
   const {account,grants}=data,available=data.generationAvailable===true;
-  nav.href=api;nav.textContent='接入说明';
-  panel.replaceChildren(identity(account),title('授权管理'));
+  panel.replaceChildren(group('management-heading',title('授权管理'),identity(account)));
   if(!grants.length){
-    panel.append(el('p','当前账号还没有已授权的应用。'),link('查看接入说明',api,'primary'));return;
+    panel.append(group('grant-empty',el('p','当前账号还没有已授权的应用。'),link('查看接入说明',api,'primary')));return;
   }
-  const showGeneration=available||grants.some(g=>g.generation===true);
-  panel.append(el('p','支持自动续期的客户端绑定长期有效，可随时解除。解除后，该应用将无法访问画布或领取结果，待确认的申请也会失效。其他应用不受影响。'),
-    el('small',(showGeneration?'只读可查询图片和视频模型及报价，查询不扣费。':'只读可查询视频模型和报价。')+
-      '读写还可修改视频参数、重命名项目和画布、删除草稿节点及撤销上一次编辑。'+
-      (showGeneration?'所有应用均无法查询余额。':'所有应用均无法查询余额或提交付费生成任务。')));
-  if(showGeneration)panel.append(el('p','付费生成按应用单独授权。'+generationNotice));
   for(const g of grants) {
     const writing=g.scopes.includes('canvas:write'),direct=g.mode==='direct';
-    const info=group('',el('b',g.clientName),
-      el('small',(writing?'可读写':'只读')+' · '+(direct?'一次授权已开启':'逐次确认')),
-      el('small',new Date(g.createdAt*1000).toLocaleDateString('zh-CN')+' 授权 · 应用编号 '+g.clientId.slice(0,8)));
-    const actions=group('actions');
-    if(g.mode==='confirm'){
-      const access=writing?'、新建项目、删除草稿节点、撤销上一次编辑并将修改保存到云端。旧版项目只读。':'，仍无法新建或修改画布。';
-      info.append(el('small','切换后，应用可直接读取画布（含正文和提示词）、查询'+(available?'图片和视频':'视频')+'报价'+access+'后续操作无需逐次确认。已提交的申请仍需单独处理。'));
-      actions.append(button('改为一次授权',async()=>{
-        await ui({op:'enableDirect',id:g.id,subject:account.subject,mode:'direct'});
-        await load();
-      },'primary'));
-    }
-    const setGeneration=async allow=>{
-      await ui({op:'setGeneration',id:g.id,subject:account.subject,allow});
-      await load();
-    };
-    if(g.generation===true){
-      info.append(el('small','付费生成已开通'));
-      actions.append(button('关闭付费生成',()=>setGeneration(false)));
-    }else if(available&&writing&&direct){
-      info.append(el('small','付费生成未开通'));
-      actions.append(button('开通付费生成',()=>{
-        panel.replaceChildren(identity(account),title('为此应用开通付费生成？'),
-          el('div',g.clientName+'\n应用编号 '+g.clientId,'detail'),el('p',generationNotice),
-          el('p','本次授权仅适用于上方应用。请确认你信任它使用当前账号的余额。','danger'),
-          group('buttons',button('取消',()=>management(data)),button('确认开通付费生成',()=>setGeneration(true),'primary')));
-      }));
-    }else if(available){
-      info.append(el('small',writing?'如需付费生成，请先改为一次授权，再单独开通。':'如需付费生成，请在客户端重新授权并选择读写权限。'));
-    }
     const remove=button('解除绑定',async()=>{
-      if(!window.confirm('确定解除与「'+g.clientName+'」的绑定？'))return;
+      if(!window.confirm('解除与「'+g.clientName+'」的绑定？\n该应用将无法访问画布或领取结果，待确认的申请也会失效。'))return;
       await ui({op:'revoke',subject:account.subject,id:g.id});await load();
-    },'danger');
-    actions.append(remove);
-    panel.append(group('line',info,actions));
+    },'revoke');
+    remove.setAttribute('aria-label','解除绑定 '+g.clientName);
+    const app=group('grant-name',el('h2',g.clientName),
+      group('grant-permissions',el('span',writing?'可读写':'只读'),el('span',direct?'一次授权':'逐次确认')));
+    const meta=group('grant-meta',el('small',new Date(g.createdAt*1000).toLocaleDateString('zh-CN')+' 授权'),
+      el('small','应用编号 '+g.clientId.slice(0,8)));
+    const grant=el('article',undefined,'grant');
+    grant.append(group('grant-app',group('app-icon'),group('grant-info',app,meta),remove));
+    if(g.mode==='confirm'){
+      const access=writing?'修改将自动保存到云端':'不能修改画布';
+      grant.append(group('permission-setting',el('small','切换后，应用可直接读取画布和提示词，'+access+'。已提交的申请仍需单独确认。'),
+        button('改为一次授权',async()=>{
+          await ui({op:'enableDirect',id:g.id,subject:account.subject,mode:'direct'});
+          await load();
+        },'primary')));
+    }
+    if(g.generation===true || (available&&writing&&direct)){
+      grant.append(paymentRow(data,g,g.id===focusGrant));
+    }else if(available&&direct){
+      grant.append(el('small','如需付费生成，请在客户端重新授权并选择读写权限。','permission-setting'));
+    }
+    panel.append(grant);
   }
 }
 function operationStatus(account,{status,writing,clientName,expiresAt,collected}){
@@ -284,7 +290,11 @@ function operation({account,pending}){
 async function load(){
   needsLogin=false;
   if(page==='consent')consent(await ui({op:'describe',flow}));
-  else if(page==='manage')management(await ui({op:'manage'}));
+  else if(page==='manage'){
+    nav.href=api;nav.textContent='接入说明';
+    panel.className='manage';
+    management(await ui({op:'manage'}));
+  }
   else if(page==='confirm')operation(await ui({op:'operation',id}));
   else start();
 }

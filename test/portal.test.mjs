@@ -14,22 +14,26 @@ const state=(status,extra={})=>({account,pending:{status,writing:true,expiresAt,
 // Run the actual browser script with only its DOM and same-origin requests simulated.
 class Element {
   children=[];
-  constructor(tag){this.tag=tag}
+  attributes=new Map();
+  constructor(tag,ownerDocument){this.tag=tag;this.ownerDocument=ownerDocument}
   append(...children){this.children.push(...children)}
   replaceChildren(...children){this.children=children}
   addEventListener(event,listener){this[event]=listener}
+  setAttribute(name,value){this.attributes.set(name,String(value))}
+  getAttribute(name){return this.attributes.get(name)??null}
+  focus(){this.ownerDocument.activeElement=this}
   querySelectorAll(tag){
     return this.children.flatMap(child=>child.tag===tag?[child]:child.querySelectorAll(tag));
   }
   get text(){return [this.textContent,...this.children.map(child=>child.text)].join(' ')}
 }
-async function portal(replies,path='/confirm?id=request'){
+async function portal(replies,path='/confirm?id=request',{confirm=true}={}){
   const panel=new Element('section'),nav=new Element('a'),calls=[];
   const redirects=[],prompts=[];
   const location=new URL('https://example.test/canvas-oauth'+path);
   location.replace=url=>redirects.push(url);
-  const window={confirm:text=>{prompts.push(text);return true}};
-  const document={getElementById:id=>({panel,nav})[id],createElement:tag=>new Element(tag),addEventListener(){}};
+  const window={confirm:text=>{prompts.push(text);return confirm}};
+  const document={getElementById:id=>({panel,nav})[id],createElement:tag=>new Element(tag,document),addEventListener(){}};
   async function fetch(url,init){
     if(url==='/api/user/auth/refresh')return Response.json({success:true,data:{access_token:'mock'}});
     if(url==='/api/video-studio/session')return Response.json({success:true,data:{token:'mock'}});
@@ -38,9 +42,9 @@ async function portal(replies,path='/confirm?id=request'){
     const reply=replies.shift();
     return reply instanceof Response?reply:Response.json(reply);
   }
-  await runInNewContext(source,{document,fetch,navigator:{},URL,URLSearchParams,window,location});
+  await runInNewContext(source,{document,fetch,navigator:{},URL,URLSearchParams,window,location,queueMicrotask});
   const buttons=()=>panel.querySelectorAll('button');
-  return {calls,panel,buttons,redirects,prompts,click:text=>buttons().find(b=>b.textContent===text).click()};
+  return {calls,panel,document,buttons,redirects,prompts,click:text=>buttons().find(b=>b.textContent===text).click()};
 }
 
 test('confirmation and result show separate full local deadlines, and a double click submits only once',async()=>{
@@ -299,26 +303,47 @@ test('read-only clients and installations without an explicit availability signa
 
 const direct={...writable,id:'direct',createdAt:1,mode:'direct',generation:false};
 const grants=(...grants)=>({account,generationAvailable:true,grants});
+function assertSwitches(buttons,expected){
+  const switches=buttons.filter(b=>b.getAttribute('role')==='switch');
+  assert.deepEqual(switches.map(b=>[b.textContent,b.getAttribute('aria-checked')]),
+    expected.map(on=>[on?'关闭付费生成':'开通付费生成',String(on)]));
+}
+
+test('management leads with the account and app permissions, keeping the charge notice by the switch',async()=>{
+  const {panel,buttons}=await portal([grants(direct)],'/manage');
+  assert.match(panel.text,/授权管理\s*当前账号\s*测试用户\s*ID 42\s*编辑应用/);
+  assert.match(panel.text,/可读写.*一次授权.*付费生成.*未开通/);
+  assert.match(panel.text,/生成图片或视频时，费用从账号余额扣除/);
+  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','开通付费生成']);
+  assertSwitches(buttons(),[false]);
+});
 
 test('management confirms the selected application before enabling and turns off without another confirmation',async()=>{
   const other={...direct,id:'other',clientName:'其他应用',clientId:'other-editor'};
   const before=grants(other,direct),after=grants(other,{...direct,generation:true});
-  const {panel,buttons,click,calls,prompts}=await portal([before,{},after,{},before],'/manage');
-  const select=()=>buttons().filter(b=>b.textContent==='开通付费生成')[1].click();
-  await select();
+  const {panel,document,buttons,click,calls,prompts}=await portal([before,{},after,{},before],'/manage');
+  const selectedSwitch=()=>buttons().find(b=>b.getAttribute('aria-label')==='编辑应用 付费生成');
+  await selectedSwitch().click();
   assert.match(panel.text,/测试用户.*为此应用开通付费生成/s);
-  assert.match(panel.text,/编辑应用\n应用编号 editor.*官网账号余额扣除.*每次生成无需再到网页确认.*随时.*关闭/s);
+  assert.match(panel.text,/编辑应用\s*应用编号 editor.*生成图片和视频.*账号余额扣除.*无需逐次确认.*随时关闭/s);
   assert.doesNotMatch(panel.text,/其他应用/);
   assert.deepEqual(buttons().map(b=>b.textContent),['取消','确认开通付费生成']);
+  assert.equal(document.activeElement,buttons()[0]);
   await click('取消');
   assert.deepEqual(calls,[{op:'manage'}]);
-  await select();
+  assertSwitches(buttons(),[false,false]);
+  assert.equal(document.activeElement,selectedSwitch());
+  await selectedSwitch().click();
   await Promise.all([click('确认开通付费生成'),click('确认开通付费生成')]);
   assert.deepEqual(calls,[{op:'manage'},{op:'setGeneration',id:'direct',subject:'42',allow:true},{op:'manage'}]);
-  assert.match(panel.text,/其他应用.*付费生成未开通.*编辑应用.*付费生成已开通/);
+  assert.match(panel.text,/其他应用.*付费生成.*未开通.*编辑应用.*付费生成.*已开通/);
+  assertSwitches(buttons(),[false,true]);
+  assert.equal(document.activeElement,selectedSwitch());
   await click('关闭付费生成');
   assert.deepEqual(calls.slice(3),[{op:'setGeneration',id:'direct',subject:'42',allow:false},{op:'manage'}]);
-  assert.doesNotMatch(panel.text,/付费生成已开通/);
+  assert.doesNotMatch(panel.text,/已开通/);
+  assertSwitches(buttons(),[false,false]);
+  assert.equal(document.activeElement,selectedSwitch());
   assert.deepEqual(prompts,[]);
 });
 
@@ -326,22 +351,25 @@ test('legacy mode must switch first, read grants stay read-only, and upgrading n
   const read={...client,id:'read',createdAt:2,mode:'direct'};
   const legacy={...direct,mode:'confirm'};
   const {panel,click,buttons,calls}=await portal([grants(read,legacy),{},grants(read,direct)],'/manage');
-  assert.match(panel.text,/重新授权并选择读写权限.*先改为一次授权，再单独开通/);
-  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','改为一次授权','解除绑定']);
+  assert.match(panel.text,/测试应用.*只读.*一次授权.*重新授权并选择读写权限.*编辑应用.*可读写.*逐次确认/);
+  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','解除绑定','改为一次授权']);
   await click('改为一次授权');
   assert.deepEqual(calls,[{op:'manage'},{op:'enableDirect',id:'direct',subject:'42',mode:'direct'},{op:'manage'}]);
-  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','开通付费生成','解除绑定']);
+  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','解除绑定','开通付费生成']);
+  assertSwitches(buttons(),[false]);
 });
 
 test('existing paid grants can still be disabled during service unavailability',async()=>{
   const enabled={...direct,generation:true};
   const {panel,calls,buttons,click}=await portal([{account,grants:[enabled],generationAvailable:false},{},
     {account,grants:[direct],generationAvailable:false}],'/manage');
-  assert.deepEqual(buttons().map(b=>b.textContent),['关闭付费生成','解除绑定']);
+  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','关闭付费生成']);
+  assertSwitches(buttons(),[true]);
   await click('关闭付费生成');
   assert.deepEqual(calls,[{op:'manage'},{op:'setGeneration',id:'direct',subject:'42',allow:false},{op:'manage'}]);
   assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定']);
-  assert.match(panel.text,/无法查询余额或提交付费生成任务/);
+  assert.doesNotMatch(panel.text,/付费生成/);
+  assert.match(panel.text,/编辑应用.*可读写.*一次授权/);
 });
 
 test('uncertain billing decisions can only refresh the grant list and never replay a change',async()=>{
@@ -357,22 +385,33 @@ test('uncertain billing decisions can only refresh the grant list and never repl
 test('switching a single legacy grant takes one click, never requests broader scopes and reloads its state',async()=>{
   for(const app of [client,writable]){
     const grant={...app,id:'old',createdAt:1,mode:'confirm'};
-    const other={...client,id:'other',createdAt:2,mode:'direct'};
+    const other={...client,id:'other',clientName:'其他应用',createdAt:2,mode:'direct'};
     const before={account,grants:[other,grant]};
     const after={account,grants:[other,{...grant,mode:'direct'}]};
     const {panel,calls,click,prompts,buttons}=await portal([before,{},after],'/manage');
-    assert.match(panel.text,/绑定长期有效.*随时解除.*无法访问画布或领取结果.*无法查询余额或提交付费/);
-    assert.match(panel.text,app===client?/只读 · 逐次确认.*无法新建或修改/:/可读写 · 逐次确认.*将修改保存到云端/);
-    if(app===writable)assert.match(panel.text,/可读写 · 逐次确认.*删除草稿节点.*撤销上一次编辑.*无需逐次确认/);
-    assert.match(panel.text,/后续操作无需逐次确认.*已提交的申请仍需单独处理/);
-    assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','改为一次授权','解除绑定']);
+    assert.match(panel.text,app===client?/测试应用.*只读.*逐次确认.*不能修改画布/:/编辑应用.*可读写.*逐次确认.*修改将自动保存到云端/);
+    assert.match(panel.text,/可直接读取画布和提示词.*已提交的申请仍需单独确认/);
+    assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','解除绑定','改为一次授权']);
     assert.deepEqual(calls,[{op:'manage'}]);
     await Promise.all([click('改为一次授权'),click('改为一次授权')]);
     assert.deepEqual(prompts,[]);
     assert.deepEqual(calls,[{op:'manage'},{op:'enableDirect',id:'old',subject:'42',mode:'direct'},{op:'manage'}]);
-    assert.match(panel.text,app===client?/只读 · 一次授权已开启/:/可读写 · 一次授权已开启/);
+    assert.match(panel.text,app===client?/测试应用.*只读.*一次授权/:/编辑应用.*可读写.*一次授权/);
+    assert.doesNotMatch(panel.text,/逐次确认/);
     assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','解除绑定']);
   }
+});
+
+test('canceling revocation leaves access and the paid switch untouched',async()=>{
+  const {panel,calls,click,prompts,buttons}=await portal([grants({...direct,generation:true})],'/manage',{confirm:false});
+  const before=panel.text;
+  await click('解除绑定');
+  assert.equal(prompts.length,1);
+  assert.match(prompts[0],/编辑应用.*无法访问画布或领取结果.*待确认的申请也会失效/s);
+  assert.deepEqual(calls,[{op:'manage'}]);
+  assert.equal(panel.text,before);
+  assertSwitches(buttons(),[true]);
+  assert.ok(buttons().every(b=>!b.disabled));
 });
 
 test('direct grants remain revocable and refresh the list after removal',async()=>{
