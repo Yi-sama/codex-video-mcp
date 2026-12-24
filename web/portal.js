@@ -178,7 +178,8 @@ function paymentRow(data,g,restoreFocus){
   toggle.setAttribute('aria-label',g.clientName+' 付费生成');
   toggle.setAttribute('aria-checked',String(on));
   const row=group('permission-setting',
-    group('setting-copy',el('b','付费生成'),el('small','生成图片或视频时，费用从账号余额扣除。')),
+    group('setting-copy',el('b','付费生成'),el('small',on?
+      'AI 现在可以帮你在画布上生图了。':'想让 AI 帮你在画布上生图，请打开此开关。')),
     group('switch-control',el('span',on?'已开通':'未开通'),toggle));
   if(restoreFocus)queueMicrotask(()=>toggle.focus());
   return row;

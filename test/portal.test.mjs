@@ -303,19 +303,23 @@ test('read-only clients and installations without an explicit availability signa
 
 const direct={...writable,id:'direct',createdAt:1,mode:'direct',generation:false};
 const grants=(...grants)=>({account,generationAvailable:true,grants});
-function assertSwitches(buttons,expected){
-  const switches=buttons.filter(b=>b.getAttribute('role')==='switch');
+function assertSwitches(panel,expected){
+  const switches=panel.querySelectorAll('button').filter(b=>b.getAttribute('role')==='switch');
   assert.deepEqual(switches.map(b=>[b.textContent,b.getAttribute('aria-checked')]),
     expected.map(on=>[on?'关闭付费生成':'开通付费生成',String(on)]));
+  const rows=panel.querySelectorAll('div').filter(node=>node.className==='permission-setting'&&
+    node.querySelectorAll('button').some(button=>switches.includes(button)));
+  assert.deepEqual(rows.map(row=>row.querySelectorAll('small')[0].textContent),
+    expected.map(on=>on?'AI 现在可以帮你在画布上生图了。':'想让 AI 帮你在画布上生图，请打开此开关。'));
 }
 
-test('management leads with the account and app permissions, keeping the charge notice by the switch',async()=>{
+test('management shows the account and app permissions with guidance for enabling image generation',async()=>{
   const {panel,buttons}=await portal([grants(direct)],'/manage');
   assert.match(panel.text,/授权管理\s*当前账号\s*测试用户\s*ID 42\s*编辑应用/);
   assert.match(panel.text,/可读写.*一次授权.*付费生成.*未开通/);
-  assert.match(panel.text,/生成图片或视频时，费用从账号余额扣除/);
+  assert.doesNotMatch(panel.text,/费用从账号余额扣除/);
   assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','开通付费生成']);
-  assertSwitches(buttons(),[false]);
+  assertSwitches(panel,[false]);
 });
 
 test('management confirms the selected application before enabling and turns off without another confirmation',async()=>{
@@ -325,24 +329,24 @@ test('management confirms the selected application before enabling and turns off
   const selectedSwitch=()=>buttons().find(b=>b.getAttribute('aria-label')==='编辑应用 付费生成');
   await selectedSwitch().click();
   assert.match(panel.text,/测试用户.*为此应用开通付费生成/s);
-  assert.match(panel.text,/编辑应用\s*应用编号 editor.*生成图片和视频.*账号余额扣除.*无需逐次确认.*随时关闭/s);
+  assert.match(panel.text,/编辑应用\s*应用编号 editor.*应用可直接生成图片和视频，费用从账号余额扣除，无需逐次确认。可随时关闭。/s);
   assert.doesNotMatch(panel.text,/其他应用/);
   assert.deepEqual(buttons().map(b=>b.textContent),['取消','确认开通付费生成']);
   assert.equal(document.activeElement,buttons()[0]);
   await click('取消');
   assert.deepEqual(calls,[{op:'manage'}]);
-  assertSwitches(buttons(),[false,false]);
+  assertSwitches(panel,[false,false]);
   assert.equal(document.activeElement,selectedSwitch());
   await selectedSwitch().click();
   await Promise.all([click('确认开通付费生成'),click('确认开通付费生成')]);
   assert.deepEqual(calls,[{op:'manage'},{op:'setGeneration',id:'direct',subject:'42',allow:true},{op:'manage'}]);
   assert.match(panel.text,/其他应用.*付费生成.*未开通.*编辑应用.*付费生成.*已开通/);
-  assertSwitches(buttons(),[false,true]);
+  assertSwitches(panel,[false,true]);
   assert.equal(document.activeElement,selectedSwitch());
   await click('关闭付费生成');
   assert.deepEqual(calls.slice(3),[{op:'setGeneration',id:'direct',subject:'42',allow:false},{op:'manage'}]);
   assert.doesNotMatch(panel.text,/已开通/);
-  assertSwitches(buttons(),[false,false]);
+  assertSwitches(panel,[false,false]);
   assert.equal(document.activeElement,selectedSwitch());
   assert.deepEqual(prompts,[]);
 });
@@ -356,7 +360,7 @@ test('legacy mode must switch first, read grants stay read-only, and upgrading n
   await click('改为一次授权');
   assert.deepEqual(calls,[{op:'manage'},{op:'enableDirect',id:'direct',subject:'42',mode:'direct'},{op:'manage'}]);
   assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','解除绑定','开通付费生成']);
-  assertSwitches(buttons(),[false]);
+  assertSwitches(panel,[false]);
 });
 
 test('existing paid grants can still be disabled during service unavailability',async()=>{
@@ -364,7 +368,7 @@ test('existing paid grants can still be disabled during service unavailability',
   const {panel,calls,buttons,click}=await portal([{account,grants:[enabled],generationAvailable:false},{},
     {account,grants:[direct],generationAvailable:false}],'/manage');
   assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','关闭付费生成']);
-  assertSwitches(buttons(),[true]);
+  assertSwitches(panel,[true]);
   await click('关闭付费生成');
   assert.deepEqual(calls,[{op:'manage'},{op:'setGeneration',id:'direct',subject:'42',allow:false},{op:'manage'}]);
   assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定']);
@@ -410,7 +414,7 @@ test('canceling revocation leaves access and the paid switch untouched',async()=
   assert.match(prompts[0],/编辑应用.*无法访问画布或领取结果.*待确认的申请也会失效/s);
   assert.deepEqual(calls,[{op:'manage'}]);
   assert.equal(panel.text,before);
-  assertSwitches(buttons(),[true]);
+  assertSwitches(panel,[true]);
   assert.ok(buttons().every(b=>!b.disabled));
 });
 
