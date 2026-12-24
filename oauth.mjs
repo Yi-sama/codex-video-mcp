@@ -77,6 +77,9 @@ export function createProvider({db,origin,clientSecretKey}) {
       code_hash TEXT UNIQUE, redirect_uri TEXT, challenge TEXT, UNIQUE(subject,client_id)
     );
     CREATE INDEX IF NOT EXISTS oauth_grants_expiry ON oauth_grants(expires);
+    CREATE TABLE IF NOT EXISTS oauth_direct (
+      grant_id TEXT PRIMARY KEY REFERENCES oauth_grants(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS oauth_tokens (
       hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,
       kind TEXT NOT NULL CHECK(kind IN ('access','refresh','spent')), scope TEXT NOT NULL,
@@ -212,8 +215,9 @@ export function createProvider({db,origin,clientSecretKey}) {
       return {clientId:row.client_id,clientName:clientsStore.getClient(row.client_id).client_name,
         redirectUri:row.redirect_uri,scopes:row.scope.split(' ')};
     },
-    decide(flow,subject,choice) {
+    decide(flow,subject,choice,mode='confirm') {
       checkSubject(subject);
+      if (!['confirm','direct'].includes(mode)) throw new InvalidRequestError('Invalid mode.');
       return transaction(at=>{
         const row=flowRow(flow,at);
         if (!row || !['deny','read','write'].includes(choice)) throw new InvalidRequestError('Invalid consent.');
@@ -224,11 +228,12 @@ export function createProvider({db,origin,clientSecretKey}) {
           url.searchParams.set('error','access_denied');
         } else {
           const scope=checkScopes(choice==='read'?[readScope]:allScopes,row.scope.split(' '));
-          const code=opaque();
+          const code=opaque(),id=randomUUID();
           db.prepare('DELETE FROM oauth_grants WHERE subject=? AND client_id=?').run(subject,row.client_id);
           db.prepare(`INSERT INTO oauth_grants(id,subject,client_id,scope,created,expires,code_hash,redirect_uri,challenge)
                       VALUES(?,?,?,?,?,?,?,?,?)`)
-            .run(randomUUID(),subject,row.client_id,scope,at,at+codeLife,digest(code),row.redirect_uri,row.challenge);
+            .run(id,subject,row.client_id,scope,at,at+codeLife,digest(code),row.redirect_uri,row.challenge);
+          if (mode==='direct') db.prepare('INSERT INTO oauth_direct VALUES(?)').run(id);
           url.searchParams.set('code',code);
         }
         return url.href;
@@ -289,10 +294,24 @@ export function createProvider({db,origin,clientSecretKey}) {
     grants(subject) {
       checkSubject(subject);
       return db.prepare(`SELECT g.id,g.client_id AS clientId,g.scope,g.created AS createdAt,
+        CASE WHEN d.grant_id IS NULL THEN 'confirm' ELSE 'direct' END AS mode,
         json_extract(c.metadata,'$.client_name') AS clientName
         FROM oauth_grants g JOIN oauth_clients c ON c.id=g.client_id
+        LEFT JOIN oauth_direct d ON d.grant_id=g.id
         WHERE g.subject=? AND g.expires>? ORDER BY g.created DESC`).all(subject,now())
         .map(({scope,...grant})=>({...grant,scopes:scope.split(' ')}));
+    },
+    enableDirect(subject,id) {
+      checkSubject(subject);
+      return db.prepare(`INSERT OR IGNORE INTO oauth_direct(grant_id)
+        SELECT id FROM oauth_grants WHERE subject=? AND id=? AND code_hash IS NULL AND expires>?`)
+        .run(subject,id,now()).changes===1;
+    },
+    direct(subject,id,clientId) {
+      return typeof subject==='string' && typeof id==='string' && typeof clientId==='string' &&
+        !!db.prepare(`SELECT 1 FROM oauth_direct d JOIN oauth_grants g ON d.grant_id=g.id
+          WHERE g.subject=? AND g.id=? AND g.client_id=? AND g.code_hash IS NULL AND g.expires>?`)
+          .get(subject,id,clientId,now());
     },
     revokeGrant(subject,id) {
       checkSubject(subject);

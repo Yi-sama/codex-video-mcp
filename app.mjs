@@ -15,6 +15,8 @@ export function createApp({origin,db,clientSecretKey,site}) {
   if(!clientSecretKey || typeof site?.authenticate!=='function') throw Error('Site integration required');
   const provider=createProvider({origin,db,clientSecretKey});
   const active=a=>provider.active(a.subject,a.grantId,a.clientId);
+  const direct=a=>provider.direct(a.subject,a.grantId,a.clientId);
+  const workspace=site.directWorkspace;
   const queue=createApprovals({origin,active,db,secret:clientSecretKey,execute:executeApproved});
   const base=origin+prefix,methods=['none','client_secret_post'];
   const metadata={
@@ -25,7 +27,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
     token_endpoint_auth_methods_supported:methods,revocation_endpoint_auth_methods_supported:methods
   };
   const {app,close}=createCanvasService({resourceUrl:origin+'/mcp',oauthMetadata:metadata,
-    verifier:provider,approvals:{queue,active}});
+    verifier:provider,approvals:{queue,active,direct,workspace}});
   app.set('trust proxy','loopback');
   app.get('/.well-known/oauth-protected-resource',(_req,res)=>res.set('Access-Control-Allow-Origin','*').json({
     resource:origin+'/mcp',authorization_servers:[metadata.issuer],scopes_supported:metadata.scopes_supported,
@@ -54,7 +56,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
   app.use(prefix+'/revoke',revocationHandler({provider}));
   app.get(prefix+'/health',(_req,res)=>{
     db.prepare('SELECT 1 FROM oauth_config').get();
-    res.json({service:'yisama-canvas',version:'0.3.0',ok:true});
+    res.json({service:'yisama-canvas',version:'0.4.0',ok:true});
   });
   for(const route of ['','/manage','/consent','/confirm'])app.get(prefix+route,(_req,res)=>res.sendFile(join(web,'index.html'),{cacheControl:false}));
   for(const file of ['portal.js','portal.css'])app.get(prefix+'/'+file,(_req,res)=>res.sendFile(join(web,file),{cacheControl:false}));
@@ -65,20 +67,25 @@ export function createApp({origin,db,clientSecretKey,site}) {
         !req.is('application/json'))return res.sendStatus(403);
     const bearer=/^Bearer ([^\s,]{1,8192})$/i.exec(req.get('authorization')??'')?.[1];
     if(!bearer)return res.sendStatus(401);
-    const {op,flow,choice,subject:shown,id,allow}=req.body??{};
+    const {op,flow,choice,subject:shown,id,allow,mode}=req.body??{};
     if(typeof op!=='string'||(flow!==undefined&&typeof flow!=='string')||(id!==undefined&&typeof id!=='string'))return res.sendStatus(400);
     let context;
     try {context=await site.authenticate(bearer,AbortSignal.timeout(9000))}
     catch(e){return res.sendStatus(e.message==='SIGN_IN'?401:503)}
     const {subject,name}=context;
     const account={subject,name};
-    if(['consent','decide','revoke'].includes(op) && shown!==subject)return res.status(409).json({error:'account_changed'});
+    if(['consent','decide','revoke','enableDirect'].includes(op) && shown!==subject)return res.status(409).json({error:'account_changed'});
     try {
       if(op==='describe'){
         const pending=provider.pending(flow);
         return pending?res.json({account,pending}):res.sendStatus(410);
       }
-      if(op==='consent')return res.json({redirect:provider.decide(flow,subject,choice)});
+      if((op==='enableDirect'||(op==='consent'&&choice!=='deny'&&mode==='direct')) &&
+        (typeof workspace?.read!=='function'||typeof workspace?.write!=='function'))return res.sendStatus(503);
+      if(op==='consent')return res.json({redirect:provider.decide(flow,subject,choice,mode)});
+      if(op==='enableDirect' && typeof id==='string' && mode==='direct'){
+        return provider.enableDirect(subject,id)?res.json({mode:'direct'}):res.sendStatus(410);
+      }
       if(op==='manage')return res.json({account,grants:provider.grants(subject)});
       if(op==='revoke' && typeof id==='string')return res.json({revoked:provider.revokeGrant(subject,id)});
       if(op==='operation'){

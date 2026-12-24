@@ -23,6 +23,8 @@ input{accent-color:var(--blue);width:20px;height:20px;flex:none;margin:0}
 .row small,.line small{margin-top:3px}
 .line{margin:16px 0 0;padding:16px 0 0;border-top:1px solid var(--line)}
 .line div{min-width:0}
+.line .actions{display:flex;flex:none;flex-direction:column;gap:8px}
+.hint{margin-top:16px}
 button,.primary{cursor:pointer;background:white;border:1px solid #c8d4dc;color:var(--ink);border-radius:10px;line-height:1.5;font-family:inherit;font-weight:600;font-size:14px;min-height:42px;padding:10px 16px;flex-shrink:0}
 .buttons{margin-top:24px}
 .buttons>*{flex:1 1 auto;text-align:center}
@@ -38,4 +40,5 @@ details{margin:16px 0}
 summary{cursor:pointer;color:var(--blue);font-size:14px}
 footer{padding:16px 6px;font-size:13px;color:var(--gray)}
 footer a{font-size:13px;color:var(--gray)}
-@media(max-width:410px){main{width:calc(100% - 24px)}section{padding:20px}.line{align-items:flex-start;flex-wrap:wrap}.buttons{flex-wrap:wrap}.buttons>*{padding-inline:10px}}
+@media(max-width:460px){.line{align-items:flex-start;flex-direction:column}.line .actions{flex-direction:row;flex-wrap:wrap}.actions>*{padding-inline:10px}}
+@media(max-width:410px){main{width:calc(100% - 24px)}section{padding:20px}.buttons{flex-wrap:wrap}.buttons>*{padding-inline:10px}}

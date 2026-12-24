@@ -20,5 +20,9 @@ export function serverConfig(env=process.env) {
   const contextPort=port('STUDIO_CONTEXT_PORT');
   const storagePort=port('STUDIO_STORAGE_PORT');
   if([contextPort,storagePort].includes(listenPort))throw Error('CANVAS_PORT must not be an upstream port');
-  return {origin,state,listenPort,contextPort,storagePort};
+  const delegationSocket=env.STUDIO_DELEGATION_SOCKET;
+  if(!delegationSocket || !isAbsolute(delegationSocket) || delegationSocket.includes('\0')) {
+    throw Error('Set STUDIO_DELEGATION_SOCKET to the private account service socket path');
+  }
+  return {origin,state,listenPort,contextPort,storagePort,delegationSocket};
 }

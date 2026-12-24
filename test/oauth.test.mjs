@@ -374,3 +374,87 @@ test('refresh alone prunes old spent hashes while recent reuse still revokes the
   assert.equal(spentCount(),0);
   assert.deepEqual(provider.grants('12'),[]);
 });
+
+test('direct consent binds one account and client through code exchange, refresh and revocation',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,0,1)});
+  const {provider,client,start,exchange,options}=fixture(t);
+  const other=provider.clientsStore.registerClient(metadata);
+  const flow=await start();
+  const code=new URL(provider.decide(flow,'12','write','direct')).searchParams.get('code');
+  const [grant]=provider.grants('12');
+  const args=['12',grant.id,client.client_id];
+  assert.equal(grant.mode,'direct');
+  assert.equal(provider.direct(...args),false);
+  const first=await exchange(code);
+  assert.equal(provider.direct(...args),true);
+  assert.equal(provider.direct('13',grant.id,client.client_id),false);
+  assert.equal(provider.direct('12',grant.id,other.client_id),false);
+  assert.equal(provider.revokeGrant('13',grant.id),false);
+  t.mock.timers.tick(first.expires_in*1000);
+  const restored=createProvider(options);
+  await assert.rejects(restored.verifyAccessToken(first.access_token),invalidToken);
+  const next=await restored.exchangeRefreshToken(client,first.refresh_token,[read]);
+  const info=await restored.verifyAccessToken(next.access_token);
+  assert.deepEqual(info.scopes,[read]);
+  assert.deepEqual(info.extra,{subject:'12',grantId:grant.id});
+  assert.equal(restored.direct(info.extra.subject,info.extra.grantId,info.clientId),true);
+  assert.deepEqual(restored.grants('12'),[grant]);
+  await restored.revokeToken(client,{token:next.refresh_token});
+  assert.equal(restored.direct(...args),false);
+  assert.equal(restored.enableDirect('12',grant.id),false);
+  assert.deepEqual(restored.grants('12'),[]);
+  await assert.rejects(restored.verifyAccessToken(next.access_token),invalidToken);
+  await assert.rejects(restored.exchangeRefreshToken(client,next.refresh_token),invalidGrant);
+});
+
+test('only the owner can upgrade an exchanged legacy grant and read-only scope stays read-only',async t=>{
+  const {provider,client,approve,exchange,options}=fixture(t);
+  const code=await approve('read');
+  const [grant]=provider.grants('12');
+  assert.equal(grant.mode,'confirm');
+  assert.equal(provider.enableDirect('12',grant.id),false);
+  const first=await exchange(code);
+  const separate=await exchange(await approve('write','13'));
+  const [other]=provider.grants('13');
+  // Simulate the pre-direct schema in this test's in-memory database.
+  options.db.exec('DROP TABLE oauth_direct');
+  const restored=createProvider(options);
+  assert.deepEqual(restored.grants('12'),[grant]);
+  assert.equal(restored.enableDirect('13',grant.id),false);
+  assert.equal(restored.direct('12',grant.id,client.client_id),false);
+  assert.equal(restored.enableDirect('12',grant.id),true);
+  assert.equal(restored.enableDirect('12',grant.id),false);
+  assert.deepEqual(restored.grants('12'),[{...grant,mode:'direct'}]);
+  assert.equal(restored.direct('12',grant.id,client.client_id),true);
+  assert.deepEqual((await restored.verifyAccessToken(first.access_token)).scopes,[read]);
+  await assert.rejects(restored.exchangeRefreshToken(client,first.refresh_token,[read,write]),
+    {errorCode:'invalid_scope'});
+  const refreshed=await restored.exchangeRefreshToken(client,first.refresh_token);
+  assert.equal(refreshed.scope,read);
+  assert.deepEqual(restored.grants('13'),[other]);
+  assert.equal(restored.direct('13',other.id,client.client_id),false);
+  assert.equal(restored.revokeGrant('12',grant.id),true);
+  assert.equal(restored.direct('12',grant.id,client.client_id),false);
+  await assert.rejects(restored.verifyAccessToken(refreshed.access_token),invalidToken);
+  assert.equal((await restored.verifyAccessToken(separate.access_token)).extra.subject,'13');
+});
+
+test('direct mode requires valid consent and never carries over to a replacement legacy grant',async t=>{
+  const {provider,client,start,approve,exchange}=fixture(t);
+  const flow=await start({scopes:[read]});
+  assert.throws(()=>provider.decide(flow,'12','read','other'),{errorCode:'invalid_request'});
+  assert.throws(()=>provider.decide(flow,'12','write','direct'),{errorCode:'invalid_scope'});
+  assert.deepEqual(provider.grants('12'),[]);
+  const code=new URL(provider.decide(flow,'12','read','direct')).searchParams.get('code');
+  const first=await exchange(code);
+  const [original]=provider.grants('12');
+  assert.equal(provider.direct('12',original.id,client.client_id),true);
+  const replacement=await exchange(await approve());
+  const [grant]=provider.grants('12');
+  assert.equal(grant.mode,'confirm');
+  assert.equal(provider.direct('12',original.id,client.client_id),false);
+  assert.equal(provider.direct('12',grant.id,client.client_id),false);
+  assert.equal((await provider.verifyAccessToken(replacement.access_token)).extra.grantId,grant.id);
+  await assert.rejects(provider.verifyAccessToken(first.access_token),invalidToken);
+  await assert.rejects(provider.exchangeRefreshToken(client,first.refresh_token),invalidGrant);
+});

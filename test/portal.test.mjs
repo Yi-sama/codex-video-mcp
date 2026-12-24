@@ -25,6 +25,10 @@ class Element {
 }
 async function portal(replies,path='/confirm?id=request'){
   const panel=new Element('section'),nav=new Element('a'),calls=[];
+  const redirects=[],prompts=[];
+  const location=new URL('https://example.test/canvas-oauth'+path);
+  location.replace=url=>redirects.push(url);
+  const window={confirm:text=>{prompts.push(text);return true}};
   const document={getElementById:id=>({panel,nav})[id],createElement:tag=>new Element(tag),addEventListener(){}};
   async function fetch(url,init){
     if(url==='/api/user/auth/refresh')return Response.json({success:true,data:{access_token:'mock'}});
@@ -34,16 +38,17 @@ async function portal(replies,path='/confirm?id=request'){
     const reply=replies.shift();
     return reply instanceof Response?reply:Response.json(reply);
   }
-  await runInNewContext(source,{document,fetch,navigator:{},URL,URLSearchParams,
-    location:new URL('https://example.test/canvas-oauth'+path)});
+  await runInNewContext(source,{document,fetch,navigator:{},URL,URLSearchParams,window,location});
   const buttons=()=>panel.querySelectorAll('button');
-  return {calls,panel,buttons,click:text=>buttons().find(b=>b.textContent===text).click()};
+  return {calls,panel,buttons,redirects,prompts,click:text=>buttons().find(b=>b.textContent===text).click()};
 }
 
 test('confirmation and result show separate full local deadlines, and a double click submits only once',async()=>{
   const {panel,calls,click,buttons}=await portal([pending,{status:'completed',writing:true,expiresAt,collected:false}]);
   assert.match(panel.text,/2030年12月31日 23:55.*24 小时/);
   assert.match(panel.text,/private-board/);
+  assert.match(panel.text,/授权管理.*一次授权.*本次申请仍需单独处理/);
+  assert.deepEqual(calls,[{op:'operation',id:'request'}]);
   await Promise.all([click('确认保存到云端'),click('确认保存到云端')]);
   assert.deepEqual(calls,[{op:'operation',id:'request'},{op:'decide',id:'request',allow:true,subject:'42'}]);
   assert.match(panel.text,/已保存到云端.*请回到客户端领取结果.*24 小时.*2031年1月1日 00:10/);
@@ -84,6 +89,7 @@ test('a competing decision reads the latest state once and running allows only m
 test('a decision without a result deadline looks it up without repeating the requested read',async()=>{
   const read={account,pending:{...pending.pending,action:{name:'studio_v2_list_projects',writing:false,args:{}}}};
   const {panel,calls,click}=await portal([read,{status:'completed'},state('completed',{writing:false})]);
+  assert.match(panel.text,/读取首页项目和画布列表/);
   await click('允许本次读取');
   assert.match(panel.text,/读取已完成.*2031年1月1日 00:10/);
   assert.deepEqual(calls.map(c=>c.op),['operation','decide','operation']);
@@ -114,18 +120,81 @@ test('account change, wrong account and invalid or revoked links require distinc
   assert.deepEqual(calls.map(c=>c.op),['operation','decide','operation','operation']);
 });
 
-test('connection guide distinguishes long-term binding from per-operation deadlines',async()=>{
+test('connection guide explains direct access and where to update existing grants',async()=>{
   const {panel,calls}=await portal([],'');
-  assert.match(panel.text,/绑定长期有效.*随时.*解除.*确认链接有效期为 24 小时.*结果另保留 24 小时/);
+  assert.match(panel.text,/绑定长期有效.*随时.*解除.*一次授权.*无需逐次确认.*授权管理.*改为一次授权/);
+  assert.match(panel.text,/首页的项目.*旧版项目只读.*官网打开项目并导入新版.*重新列出项目/);
+  assert.doesNotMatch(panel.text,/每次读取和保存都需要/);
   assert.deepEqual(calls,[]);
 });
 
-test('consent and management show revocable binding without taking action',async()=>{
-  const client={clientName:'测试应用',clientId:'example',scopes:['canvas:read']};
-  const consent=await portal([{account,pending:{...client,redirectUri:'https://example.test/return'}}],'/consent?flow=mock');
-  assert.match(consent.panel.text,/绑定长期有效.*随时.*解除.*每次读写/);
-  assert.deepEqual(consent.calls,[{op:'describe',flow:'mock'}]);
-  const manage=await portal([{account,grants:[{...client,createdAt:1}]}],'/manage');
-  assert.match(manage.panel.text,/绑定长期有效.*随时解除.*无法访问画布或领取结果/);
-  assert.deepEqual(manage.calls,[{op:'manage'}]);
+const client={clientName:'测试应用',clientId:'example',scopes:['canvas:read']};
+const writable={...client,clientId:'editor',clientName:'编辑应用',scopes:['canvas:read','canvas:write']};
+const redirectUri='https://example.test/return';
+
+test('new consent describes direct access, defaults to read, and requires an explicit choice for writes',async()=>{
+  for(const [app,choice] of [[client,'read'],[writable,'read'],[writable,'write'],[writable,'deny']]){
+    const redirect=redirectUri+(choice==='deny'?'?error=access_denied':'?code=mock');
+    const {panel,calls,click,redirects}=await portal([{account,pending:{...app,redirectUri}},{redirect}],'/consent?flow=mock');
+    assert.match(panel.text,/正文和提示词.*一次授权.*无需逐次确认.*绑定长期有效.*随时.*解除.*无法查询余额或提交付费/);
+    assert.deepEqual(calls,[{op:'describe',flow:'mock'}]);
+    const [read,write]=panel.querySelectorAll('input');
+    assert.ok(read.checked&&read.disabled);
+    assert.match(panel.text,/允许只读访问/);
+    if(app===client){
+      assert.equal(write,undefined);
+      assert.doesNotMatch(panel.text,/允许新建和编辑|读写访问/);
+    }else{
+      assert.ok(!write.checked);
+      assert.match(panel.text,/允许新建和编辑.*直接保存到云端.*旧版项目只读/);
+    }
+    if(choice==='write'){
+      write.checked=true;
+      write.change();
+      await click('允许读写访问');
+    }else await click(choice==='deny'?'拒绝':'允许只读访问');
+    assert.deepEqual(calls.slice(1),[{op:'consent',subject:'42',flow:'mock',choice,mode:'direct'}]);
+    assert.deepEqual(redirects,[redirect]);
+  }
+});
+
+test('switching a single legacy grant takes one click, never requests broader scopes and reloads its state',async()=>{
+  for(const app of [client,writable]){
+    const grant={...app,id:'old',createdAt:1,mode:'confirm'};
+    const other={...client,id:'other',createdAt:2,mode:'direct'};
+    const before={account,grants:[other,grant]};
+    const after={account,grants:[other,{...grant,mode:'direct'}]};
+    const {panel,calls,click,prompts,buttons}=await portal([before,{},after],'/manage');
+    assert.match(panel.text,/绑定长期有效.*随时解除.*无法访问画布或领取结果.*无法查询余额或提交付费/);
+    assert.match(panel.text,app===client?/只读 · 逐次确认.*无法新建或修改/:/可读写 · 逐次确认.*将修改保存到云端/);
+    assert.match(panel.text,/后续操作无需逐次确认.*已提交的申请仍需单独处理/);
+    assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','改为一次授权','解除绑定']);
+    assert.deepEqual(calls,[{op:'manage'}]);
+    await Promise.all([click('改为一次授权'),click('改为一次授权')]);
+    assert.deepEqual(prompts,[]);
+    assert.deepEqual(calls,[{op:'manage'},{op:'enableDirect',id:'old',subject:'42',mode:'direct'},{op:'manage'}]);
+    assert.match(panel.text,app===client?/只读 · 一次授权已开启/:/可读写 · 一次授权已开启/);
+    assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','解除绑定']);
+  }
+});
+
+test('direct grants remain revocable and refresh the list after removal',async()=>{
+  const grant={...client,id:'active',createdAt:1,mode:'direct'};
+  const {panel,calls,click,prompts}=await portal([{account,grants:[grant]},{revoked:true},{account,grants:[]}],'/manage');
+  await click('解除绑定');
+  assert.equal(prompts.length,1);
+  assert.deepEqual(calls,[{op:'manage'},{op:'revoke',id:'active',subject:'42'},{op:'manage'}]);
+  assert.match(panel.text,/还没有已授权的应用/);
+});
+
+test('a stale or uncertain upgrade can only reload management, never resubmit the decision',async()=>{
+  const grant={...client,id:'old',createdAt:1,mode:'confirm'};
+  for(const [status,message] of [[409,/登录账号已变化/],[410,/授权已失效/],[503,/重新查看授权状态/]]){
+    const {panel,calls,buttons,click}=await portal([{account,grants:[grant]},Response.json({},{status}),{account,grants:[]}],'/manage');
+    await click('改为一次授权');
+    assert.match(panel.text,message);
+    assert.deepEqual(buttons().map(b=>b.textContent),['重新查看']);
+    await click('重新查看');
+    assert.deepEqual(calls.map(c=>c.op),['manage','enableDirect','manage']);
+  }
 });

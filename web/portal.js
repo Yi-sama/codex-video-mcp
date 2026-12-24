@@ -42,6 +42,10 @@ function showError(e){
     return;
   }
   if(e.message==='EXPIRED'){
+    if(page==='manage'){
+      panel.replaceChildren(title('授权已失效'),el('p','请重新查看当前账号的授权。'),button('重新查看',load));
+      return;
+    }
     panel.replaceChildren(title('链接已失效'),el('p',page==='confirm'?
       '此链接已无法用于确认。请回到客户端核对状态，避免重复保存。':'请回到客户端重新发起连接。'));
     return;
@@ -49,7 +53,7 @@ function showError(e){
   const text={
     CHANGED:'当前登录账号已变化。请重新查看并核对账号。',
     DENIED:'当前账号暂时无法使用云画布。请在官网核对工作台权限。',
-    UNKNOWN:'暂时无法确认结果。请回到客户端核对状态，不要重复提交。',
+    UNKNOWN:page==='manage'?'暂时无法确认结果。请重新查看授权状态。':'暂时无法确认结果。请回到客户端核对状态，不要重复提交。',
   }[e.message]||'暂时无法连接官网。请检查网络后刷新。';
   panel.replaceChildren(title('暂时无法继续'),el('p',text),button('重新查看',load));
 }
@@ -76,7 +80,7 @@ async function siteSession(){
 }
 async function ui(body) {
   const token=await siteSession();
-  const decision=['consent','decide','revoke'].includes(body.op);
+  const decision=['consent','decide','enableDirect','revoke'].includes(body.op);
   let res;
   try{
     res=await fetch(api+'/ui',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
@@ -100,8 +104,10 @@ function start(){
   },'primary');
   panel.replaceChildren(title('连接无限画布'),el('p','在支持远程 MCP 和 OAuth 的客户端中添加以下地址。'),
     el('div',connect,'detail'),group('buttons',copy),el('h2','首次连接'),
-    el('p','在客户端选择登录，回到官网核对应用和账号。可以选择只读，或允许新建和编辑。支持自动续期的客户端绑定长期有效，可随时在授权管理中解除。'),
-    el('h2','使用画布'),el('p','你可以说「列出我的云画布」。每次读取和保存都需要你在官网确认。确认链接有效期为 24 小时，操作完成后结果另保留 24 小时。'),
+    el('p','在客户端选择登录，回到官网核对应用和账号。默认只读，也可以按需允许新建和编辑。支持自动续期的客户端绑定长期有效，可随时在授权管理中解除。'),
+    el('h2','使用画布'),el('p','一次授权后，应用可以在授权范围内直接操作，无需逐次确认。试试对客户端说「列出我首页的项目和各项目下的画布」。'),
+    el('p','旧版项目只读。如需编辑，请先在官网打开项目并导入新版，再让客户端重新列出项目。'),
+    el('p','已绑定的应用如果仍需逐次确认，可在「授权管理」中改为一次授权。'),
     el('small','无需安装无限助手。此版本不支持查询余额或提交付费生成。'));
 }
 function permission(text,hint,input){
@@ -116,7 +122,7 @@ function consent({account,pending}){
   const callback=new URL(pending.redirectUri);
   const canWrite=pending.scopes.includes('canvas:write');
   const choose=async choice=>{
-    const {redirect}=await ui({op:'consent',subject:account.subject,flow,choice});
+    const {redirect}=await ui({op:'consent',subject:account.subject,flow,choice,mode:'direct'});
     const target=new URL(redirect);
     if(target.origin!==callback.origin || target.pathname!==callback.pathname)throw Error('UNKNOWN');
     panel.replaceChildren(title('正在返回客户端'),el('p','如果客户端没有自动打开，请使用下方按钮。'),link('返回客户端',redirect,'primary'));
@@ -125,11 +131,12 @@ function consent({account,pending}){
   panel.replaceChildren(identity(account),title('允许应用连接画布？'),
     el('div',pending.clientName,'detail'),el('small','回调地址　'+callback.origin+callback.pathname),
     el('small','应用名称由客户端提供。仅在你刚发起连接时继续。'),
-    permission('读取画布','查看列表、节点和连线。包含正文的请求会单独标明。',read));
-  if(canWrite)panel.append(permission('允许新建和编辑','可调整节点、提示词和连线。每次保存仍需确认。',write));
-  const grant=button('允许只读访问',()=>choose(write.checked?'write':'read'),'primary');
+    permission('读取画布','可查看首页项目和画布的节点、连线、正文和提示词，包含旧版项目。',read));
+  if(canWrite)panel.append(permission('允许新建和编辑','可新建项目，修改新版画布的节点、提示词和连线，直接保存到云端。旧版项目只读。',write));
+  const grant=button('允许只读访问',()=>choose(canWrite&&write.checked?'write':'read'),'primary');
   write.addEventListener('change',()=>{grant.textContent=write.checked?'允许读写访问':'允许只读访问'});
-  panel.append(el('p','支持自动续期的客户端绑定长期有效，可随时在授权管理中解除。每次读写都需你确认。不会开放余额或付费生成。'),
+  panel.append(el('p','一次授权后，应用可直接使用所选权限，无需逐次确认。支持自动续期的客户端绑定长期有效，可随时在授权管理中解除。'),
+    el('small','应用无法查询余额或提交付费生成任务。'),
     group('buttons',button('拒绝',()=>choose('deny')),grant));
 }
 function management({account,grants}){
@@ -138,15 +145,28 @@ function management({account,grants}){
   if(!grants.length){
     panel.append(el('p','当前账号还没有已授权的应用。'),link('查看接入说明',api,'primary'));return;
   }
-  panel.append(el('p','支持自动续期的客户端绑定长期有效，可随时解除。解除后，该应用将无法访问画布或领取结果，待确认的申请也会失效。其他应用不受影响。'));
+  panel.append(el('p','支持自动续期的客户端绑定长期有效，可随时解除。解除后，该应用将无法访问画布或领取结果，待确认的申请也会失效。其他应用不受影响。'),
+    el('small','所有应用均无法查询余额或提交付费生成任务。'));
   for(const g of grants) {
+    const writing=g.scopes.includes('canvas:write'),direct=g.mode==='direct';
+    const info=group('',el('b',g.clientName),
+      el('small',(writing?'可读写':'只读')+' · '+(direct?'一次授权已开启':'逐次确认')),
+      el('small',new Date(g.createdAt*1000).toLocaleDateString('zh-CN')+' 授权 · 应用编号 '+g.clientId.slice(0,8)));
+    const actions=group('actions');
+    if(g.mode==='confirm'){
+      const access=writing?'、新建项目并将修改保存到云端。旧版项目只读。':'，仍无法新建或修改画布。';
+      info.append(el('small','切换后，应用可直接读取画布（含正文和提示词）'+access+'后续操作无需逐次确认。已提交的申请仍需单独处理。'));
+      actions.append(button('改为一次授权',async()=>{
+        await ui({op:'enableDirect',id:g.id,subject:account.subject,mode:'direct'});
+        await load();
+      },'primary'));
+    }
     const remove=button('解除绑定',async()=>{
       if(!window.confirm('确定解除与「'+g.clientName+'」的绑定？'))return;
       await ui({op:'revoke',subject:account.subject,id:g.id});await load();
     },'danger');
-    panel.append(group('line',group('',el('b',g.clientName),
-      el('small',(g.scopes.includes('canvas:write')?'可读写':'只读')+'　'+new Date(g.createdAt*1000).toLocaleDateString('zh-CN')+' 授权'),
-      el('small','应用编号 '+g.clientId.slice(0,8))),remove));
+    actions.append(remove);
+    panel.append(group('line',info,actions));
   }
 }
 function operationStatus(account,{status,writing,clientName,expiresAt,collected}){
@@ -173,7 +193,7 @@ function operation({account,pending}){
   if(pending.status!=='pending')return operationStatus(account,pending);
   const {name,args,writing,title:board}=pending.action;
   const actions={
-    studio_v2_list_projects:'读取画布列表',studio_v2_get_project:args.includeText?'读取画布及正文和提示词':'读取画布结构',
+    studio_v2_list_projects:'读取首页项目和画布列表',studio_v2_get_project:args.includeText?'读取画布及正文和提示词':'读取画布结构',
     studio_v2_create_project:'新建云画布',studio_v2_edit_project:'保存画布修改'
   };
   const decide=async allow=>{
@@ -194,7 +214,8 @@ function operation({account,pending}){
   details.open=writing;
   details.append(el('summary','查看完整请求'),el('pre',JSON.stringify(args,null,2),'detail'));
   panel.append(details,el('p',writing?'本次修改会同步到云端，不会触发生成。':'仅向此次申请的应用返回所请求的数据。'),
-    group('buttons',button('拒绝',()=>decide(false)),button(writing?'确认保存到云端':'允许本次读取',()=>decide(true),'primary')));
+    group('buttons',button('拒绝',()=>decide(false)),button(writing?'确认保存到云端':'允许本次读取',()=>decide(true),'primary')),
+    el('small','如需免去后续确认，可在「授权管理」中改为一次授权。本次申请仍需单独处理。','hint'));
 }
 async function load(){
   needsLogin=false;
