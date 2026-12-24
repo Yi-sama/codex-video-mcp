@@ -80,6 +80,9 @@ export function createProvider({db,origin,clientSecretKey}) {
     CREATE TABLE IF NOT EXISTS oauth_direct (
       grant_id TEXT PRIMARY KEY REFERENCES oauth_grants(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS canvas_paid (
+      grant_id TEXT PRIMARY KEY REFERENCES oauth_direct(grant_id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS oauth_tokens (
       hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES oauth_grants(id) ON DELETE CASCADE,
       kind TEXT NOT NULL CHECK(kind IN ('access','refresh','spent')), scope TEXT NOT NULL,
@@ -215,8 +218,9 @@ export function createProvider({db,origin,clientSecretKey}) {
       return {clientId:row.client_id,clientName:clientsStore.getClient(row.client_id).client_name,
         redirectUri:row.redirect_uri,scopes:row.scope.split(' ')};
     },
-    decide(flow,subject,choice,mode='confirm') {
+    decide(flow,subject,choice,mode='confirm',generation=false) {
       checkSubject(subject);
+      if (generation && (choice!=='write'||mode!=='direct')) throw new InvalidRequestError('Invalid generation permission.');
       if (!['confirm','direct'].includes(mode)) throw new InvalidRequestError('Invalid mode.');
       return transaction(at=>{
         const row=flowRow(flow,at);
@@ -234,6 +238,7 @@ export function createProvider({db,origin,clientSecretKey}) {
                       VALUES(?,?,?,?,?,?,?,?,?)`)
             .run(id,subject,row.client_id,scope,at,at+codeLife,digest(code),row.redirect_uri,row.challenge);
           if (mode==='direct') db.prepare('INSERT INTO oauth_direct VALUES(?)').run(id);
+          if (generation) db.prepare('INSERT INTO canvas_paid VALUES(?)').run(id);
           url.searchParams.set('code',code);
         }
         return url.href;
@@ -312,6 +317,22 @@ export function createProvider({db,origin,clientSecretKey}) {
         !!db.prepare(`SELECT 1 FROM oauth_direct d JOIN oauth_grants g ON d.grant_id=g.id
           WHERE g.subject=? AND g.id=? AND g.client_id=? AND g.code_hash IS NULL AND g.expires>?`)
           .get(subject,id,clientId,now());
+    },
+    setGeneration(subject,id,allow) {
+      checkSubject(subject);
+      return transaction(at=>{
+        const g=db.prepare(`SELECT g.scope FROM oauth_grants g JOIN oauth_direct d ON g.id=d.grant_id
+          WHERE g.id=? AND g.subject=? AND g.code_hash IS NULL AND g.expires>?`).get(id,subject,at);
+        if (!g?.scope.split(' ').includes(writeScope) || typeof allow!=='boolean') return false;
+        if (allow) db.prepare('INSERT OR IGNORE INTO canvas_paid VALUES(?)').run(id);
+        else db.prepare('DELETE FROM canvas_paid WHERE grant_id=?').run(id);
+        return true;
+      });
+    },
+    paid(subject,id,clientId) {
+      return !!db.prepare(`SELECT 1 FROM canvas_paid p JOIN oauth_grants g ON p.grant_id=g.id
+        WHERE g.subject=? AND g.id=? AND g.client_id=? AND g.code_hash IS NULL AND g.expires>?
+        AND instr(' '||g.scope||' ', ' canvas:write ')>0`).get(subject,id,clientId,now());
     },
     revokeGrant(subject,id) {
       checkSubject(subject);

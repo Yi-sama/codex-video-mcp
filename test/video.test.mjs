@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attachEstimates, listVideo, readVideo, resolveVideo, validateVideoArgs, validateVideoInputs, videoTool } from '../lib/video.mjs';
+import { attachEstimates, listVideo, readVideo, resolveVideo, selectTextVideo, validateVideoArgs, validateVideoInputs, videoTool } from '../lib/video.mjs';
 
 const model = 'A::Demo Video（A）';
 const upload = { protocol: 'gway', images: 2, videos: 1, audios: 1, max_files: 3, max_file_bytes: 1024 };
@@ -44,6 +44,7 @@ test('model, options and quote come from the same enabled group, rounding only t
   assert.deepEqual(result, { offset: 0, limit: 32, total: 1, models: [{
     model, unit: '秒', durations: [5, 10], omitDuration: false, sizes: ['9:16', '16:9'],
     modes: ['文生视频', '全能参考', '首帧', '首尾帧'], referenceVideo: false, qualities: ['720p', '1080p'],
+    canGenerateTextVideo: true,
     rates: [
       { quality: '720p', rate: '$0.001502', referenceVideoRate: null, extraPerInputSecond: null },
       { quality: '1080p', rate: '$0.30', referenceVideoRate: null, extraPerInputSecond: null },
@@ -56,6 +57,41 @@ test('model, options and quote come from the same enabled group, rounding only t
   assert.equal(listVideo(source, { size: '1:1' }).total, 0);
   assert.throws(() => listVideo(source, { model: 'Demo Video（A）' }), /INVALID_VIDEO_SETTINGS/);
   assert.throws(() => listVideo(source, { model, seconds: 15 }), /INVALID_VIDEO_SETTINGS/);
+});
+
+test('single-video eligibility follows group counts without changing quotes or draft options', () => {
+  const { source, profile, clip } = fixture();
+  const args = { model, videoMode: '文生视频', quality: '720p', size: '9:16', seconds: 10 };
+  const quote = listVideo(source, args).models[0];
+  for (const counts of [undefined, null, [], [1], [1, 2]]) {
+    profile.counts = counts;
+    assert.equal(listVideo(source, args).models[0].canGenerateTextVideo, true);
+    const selected = selectTextVideo(source, args);
+    assert.deepEqual(selected.estimate, { ...quote.estimate, unit: quote.unit });
+    assert.deepEqual(selected.fields, { model, resolution: '720p', aspect_ratio: '9:16', seconds: 10, mode: 'text' });
+  }
+  for (const counts of [[2], ['1'], '1']) {
+    profile.counts = counts;
+    assert.deepEqual(listVideo(source, args).models, [{ ...quote, canGenerateTextVideo: false }]);
+    assert.equal(listVideo(source).models[0].canGenerateTextVideo, false);
+    assert.deepEqual(readVideo(resolveVideo(source, {}, args)), args);
+    assert.throws(() => selectTextVideo(source, args), /INVALID_VIDEO_SETTINGS/);
+  }
+  profile.counts = [1];
+  clip.parameters.groups.video.video.counts = [2];
+  assert.equal(listVideo(source, args).models[0].canGenerateTextVideo, false);
+  assert.throws(() => selectTextVideo(source, args), /INVALID_VIDEO_SETTINGS/);
+});
+
+test('eligibility describes the quoted mode even when the model also supports text', () => {
+  const { source } = fixture();
+  for (const videoMode of ['全能参考', '首帧', '首尾帧']) {
+    const args = { model, videoMode };
+    const row = listVideo(source, args).models[0];
+    assert.ok(row.modes.includes('文生视频'));
+    assert.equal(row.canGenerateTextVideo, false);
+    assert.throws(() => selectTextVideo(source, args), /INVALID_REFERENCE/);
+  }
 });
 
 test('pagination follows filtering, preserves exact IDs and never returns unsafe selections', () => {
@@ -104,6 +140,8 @@ test('optional duration and aspect ratio require complete per-request capabiliti
   assert.equal(row.omitDuration, true);
   assert.equal(row.estimate.total, '¥1.05');
   assert.equal(row.estimate.size, '默认比例');
+  assert.equal(row.canGenerateTextVideo, true);
+  assert.deepEqual(selectTextVideo(source, { model }).fields, { model, resolution: '720p' });
   const saved = resolveVideo(source, {}, { model });
   assert.equal(saved.seconds, '');
   assert.equal(Object.hasOwn(readVideo(saved), 'seconds'), false);
@@ -121,6 +159,7 @@ test('reference bands, input surcharges and upload limits are independent from o
   const query = { model, referenceVideo: true, seconds: 10 };
   const row = listVideo(source, query).models[0];
   assert.deepEqual(row.modes, ['文生视频', '全能参考', '首尾帧']);
+  assert.equal(row.canGenerateTextVideo, false);
   assert.deepEqual(row.qualities, ['720p']);
   assert.equal(row.estimate.quality, '720p');
   assert.equal(row.estimate.total, '$1.50');

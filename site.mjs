@@ -1,6 +1,6 @@
-import {request as httpRequest} from 'node:http';
 import {createStudioWorkspace} from './service.mjs';
 import {homePlan} from './lib/home.mjs';
+import {checkRequestId,localStudioRequest,studioJobs} from './lib/studio-transport.mjs';
 
 const v2='/api/video-studio/storage/canvas-v2';
 const classic='/api/video-studio/storage/workspace';
@@ -8,31 +8,28 @@ const catalogPath='/api/video-studio/catalog';
 
 // Only use an OS-protected local socket. Never accept the socket path, account
 // selector, headers or upstream URL from the connected MCP client.
-function delegate(socketPath,actor,path,{method,headers,body,signal}) {
-  if (!/^[1-9]\d{0,15}$/.test(actor.subject) || !Number.isSafeInteger(Number(actor.subject)) ||
-      !actor.grantId || !actor.clientId || ![v2,classic,catalogPath].includes(path) ||
-      (method!=='GET' && !(method==='PUT' && path===v2 && actor.writable))) throw Error('NO_PERMISSION');
-  signal.throwIfAborted();
-  return new Promise((resolve,reject)=>{
-    const req=httpRequest({socketPath,path,method,signal,agent:false,headers:{...headers,
-      'X-Canvas-Subject':actor.subject,'X-Canvas-Scope':method==='PUT'?'write':'read'
-    }},res=>{
-      const chunks=[];
-      let size=0;
-      res.on('error',reject);
-      res.on('data',chunk=>{
-        size+=chunk.length;
-        if(size>24*1024*1024)res.destroy(Error('WORKSPACE_TOO_LARGE'));
-        else chunks.push(chunk);
-      });
-      res.on('end',()=>{
-        const status=res.statusCode;
-        resolve({status,ok:status===200,json:()=>JSON.parse(Buffer.concat(chunks).toString('utf8'))});
-      });
-    });
-    req.on('error',reject);
-    req.end(body);
-  });
+function directHome(delegationSocket,jobsSocket,publicRead) {
+  function send(actor,path,options) {
+    const {method}=options;
+    if(![v2,classic,catalogPath].includes(path) || (method!=='GET' && !(method==='PUT' && path===v2)))
+      throw Error('NO_PERMISSION');
+    if(jobsSocket && path===catalogPath)return localStudioRequest(jobsSocket,actor,'catalog','/catalog',options);
+    return localStudioRequest(delegationSocket,actor,method==='PUT'?'write':'read',path,options);
+  }
+  const home=homeWorkspace(send,publicRead);
+  if(!jobsSocket)return home;
+  return {...home,jobs:studioJobs(jobsSocket),
+    async write(actor,body,signal,requestId) {
+      if(requestId===undefined)return home.write(actor,body,signal);
+      checkRequestId(requestId);
+      // Keep the normal conditional save and conflict handling. Bind the
+      // receipt to this single PUT without changing the manifest or actor.
+      const resultWriter=createStudioWorkspace((user,path,options)=>send(user,path,{
+        ...options,headers:{...options.headers,'X-Canvas-Result':requestId}
+      }));
+      return resultWriter.write(actor,body,signal);
+    }
+  };
 }
 
 function homeWorkspace(send,publicRead) {
@@ -50,10 +47,14 @@ function homeWorkspace(send,publicRead) {
         return result.data;
       }
       try {
-        // Account eligibility is private. The public price card and currency
-        // never receive a browser identity, OAuth token or delegated headers.
-        const catalog=await read(send(actor,catalogPath,options),true);
-        const [data,site]=await Promise.all(['/api/pricing','/api/status'].map(path=>read(publicRead(path,options))));
+        // Account-only prices travel with the trusted catalog. Legacy
+        // services without pricing still use the anonymous public card.
+        const {pricing,...catalog}=await read(send(actor,catalogPath,options),true);
+        if(pricing!==undefined && !Array.isArray(pricing))throw Error('VIDEO_CATALOG_UNAVAILABLE');
+        const [data,site]=await Promise.all([
+          pricing===undefined?read(publicRead('/api/pricing',options)):pricing,
+          read(publicRead('/api/status',options))
+        ]);
         return {catalog,pricing:{data},site};
       } catch(e) {
         signal.throwIfAborted();
@@ -76,13 +77,13 @@ function homeWorkspace(send,publicRead) {
   };
 }
 
-export function studioSite({origin,contextPort,storagePort,delegationSocket},request=fetch) {
+export function studioSite({origin,contextPort,storagePort,delegationSocket,jobsSocket},request=fetch) {
   const identityUrl='http://127.0.0.1:'+contextPort;
   const storageUrl='http://127.0.0.1:'+storagePort;
   const host=new URL(origin).host;
   const publicRead=(path,options)=>request(identityUrl+path,{...options,headers:{Accept:'application/json',Host:host}});
   return {
-    directWorkspace:delegationSocket?homeWorkspace((...args)=>delegate(delegationSocket,...args),publicRead):undefined,
+    directWorkspace:delegationSocket?directHome(delegationSocket,jobsSocket,publicRead):undefined,
     async authenticate(bearer,signal) {
       const authorization='Bearer '+bearer;
       const response=await request(identityUrl+'/api/video-studio/context',{

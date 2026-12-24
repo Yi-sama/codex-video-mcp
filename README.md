@@ -1,6 +1,6 @@
 # 无限画布 MCP
 
-在 Codex、Claude Code 等客户端中查看云端画布和视频节点的预估费用，查询当前账号可用的视频模型和报价。允许编辑后，还能新建和重命名项目、编辑画布、删除草稿节点或撤销上一次编辑。旧版项目可直接查看，导入新版后可编辑。连接官网服务无需安装无限助手或下载本仓库。
+在 Codex、Claude Code 等客户端中查看云端画布，查询当前账号可用的图片和视频模型及报价。允许编辑后，可以新建和重命名项目、编辑画布、删除草稿节点或撤销上一次编辑。单独开通付费生成后，还可以用文字生成图片或视频，并将结果填回新版画布。连接官网服务无需安装无限助手或下载本仓库。
 
 **远程地址**　`https://api.yisama.asia/mcp` · Streamable HTTP · OAuth 2.1 + PKCE
 
@@ -31,14 +31,20 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 ### 一次授权
 
 1. 在官网核对当前账号、应用名和回调地址。只允许你信任的应用连接。
-2. 默认只读，应用可读取画布结构、正文、提示词和视频参数，也可查询视频报价。勾选「允许新建和编辑」后，应用可以直接保存到云端。
-3. 点击「允许只读访问」或「允许读写访问」，返回客户端，试着说「用 yisama-cloud 列出我首页的项目和各项目下的画布」。
+2. 默认只读，应用可读取画布结构、正文、提示词和视频参数，也可查询模型报价。只想编辑时，勾选「允许新建和编辑」即可，应用可以直接保存到云端。
+3. 确认所选权限后返回客户端，试着说「用 yisama-cloud 列出我首页的项目和各项目下的画布」。
 
-**升级到 0.6.0 无需重新授权。** 原有读写权限包含删除草稿节点和撤销编辑。一次授权模式下，这两项操作会直接保存到云端。只读权限保持只读。若要增加写入权限，请在客户端重新发起授权并选择读写。
+支持刷新令牌的客户端绑定后长期有效。访问令牌有效期为 15 分钟，由客户端按需刷新。可随时在[授权管理](https://api.yisama.asia/canvas-oauth/manage)解除绑定。该应用随即失去访问权限，待确认的申请和未领取的结果也会失效。请勿转发回调地址、授权码或确认链接。
 
-可在[授权管理](https://api.yisama.asia/canvas-oauth/manage)查看当前模式。若显示「逐次确认」，点击「改为一次授权」即可对后续操作生效。已提交的申请仍需单独处理。
+### 为指定应用开通付费生成
 
-支持刷新令牌的客户端绑定后长期有效。访问令牌有效期为 15 分钟，由客户端按需刷新。你可以随时在授权管理中解除绑定，该应用随即失去访问权限，待确认的申请和未领取的结果也会失效。请勿转发回调地址、授权码或确认链接。此服务无法查询余额或提交付费生成任务。
+**升级到 0.7.0 不会自动开通付费生成。** 这项权限默认关闭，每个应用绑定单独设置。开通一次后，应用可提交生图和视频任务，费用从官网账号余额扣除，每次生成无需再到网页确认。应用无法查询余额。
+
+- 如果应用已有**一次授权的读写权限**，打开[授权管理](https://api.yisama.asia/canvas-oauth/manage)，在对应应用下点击「开通付费生成」，核对账号、应用名和应用编号后点击「确认开通付费生成」。无需重新绑定。
+- 如果应用有读写权限但仍需**逐次确认**，先点击「改为一次授权」，再单独开通。切换后，后续读写直接生效，已提交的申请仍需单独处理。
+- 如果应用**只能读取**，请在客户端重新发起授权并选择读写。新授权时也可直接勾选「允许付费生成图片和视频」，同时授予读写权限。
+
+如需停用，在同一应用下点击「关闭付费生成」。原有读写权限保留，提交和查进度的工具将停用，后台也会暂停该绑定的进度查询和回填。关闭权限或解除绑定不会取消官网已受理的任务，请到官网生成记录核对结果和费用。
 
 ### 查找和编辑首页项目
 
@@ -52,9 +58,13 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 | --- | --- | --- |
 | `studio_v2_list_projects` | 分页列出首页项目、每个项目下的画布及工作区版本 | 只读 |
 | `studio_v2_get_project` | 读取画布名、所属项目名、节点和连线。新版画布还返回视频参数、报价状态和 `canUndo`。设置 `includeText: true` 才返回经处理的正文和提示词摘要 | 只读 |
+| `studio_v2_list_image_models` | 查询文生图模型、可选参数及单张报价 | 只读 |
 | `studio_v2_list_video_models` | 按账号列出可用视频模型、参数选项和报价，可指定模型或参数筛选 | 只读 |
 | `studio_v2_create_project` | 新建一个包含一张同名空白画布的新版项目 | 读写 |
 | `studio_v2_edit_project` | 修改新版画布的节点、文本、连线和视频参数，重命名画布或所属项目，删除草稿节点，或单独撤销上一次编辑 | 读写 |
+| `studio_v2_prepare_generation` | 为一个图片或视频草稿报价，返回一次性编号，不扣费 | 一次授权且读写 |
+| `studio_v2_submit_generation` | 按报价编号提交一个付费任务 | 另须开通付费生成 |
+| `studio_v2_job_status` | 查询同一任务，成功后尝试回填，不另扣费 | 另须开通付费生成 |
 | `canvas_operation_result` | 仅用于按原申请 `id` 查询或领取逐次确认的结果 | 与原申请相同 |
 
 ### 一次授权后的调用顺序
@@ -65,7 +75,7 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 - 每次编辑前，在同一连接中调用 `studio_v2_get_project` 读取目标画布，将同一 `projectId` 和本次读取的 `revision` 传给 `studio_v2_edit_project`。
 - 重连、从逐次确认切换为一次授权或遇到版本冲突后，先重新读取。一次授权模式不接受 `readApprovalId`。保存状态不明确时，先核对云端内容，避免重复写入。
 
-### 查询报价、保存草稿并回读
+### 查询视频报价、保存草稿并回读
 
 以下示例使用虚构的编号和模型名。调用时用实际返回值替换。查询和保存草稿都不会提交生成任务或扣费。
 
@@ -102,6 +112,36 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 | `invalid` | 已保存的参数不完整或当前不可用。用 `studio_v2_list_video_models` 核对模型和参数。 |
 
 模型的 `qualities`、`sizes`、`modes`、`durations` 分别对应分辨率、画幅、模式和时长。若 `omitDuration` 为真，省略 `seconds`。报价按 `unit` 显示每秒或每次单价，实际费用以官网结算为准。用视频作参考时，在报价查询中加 `"referenceVideo":true`，模式选「全能参考」。若 `estimate.total` 为 `null`，还需在 `subtotal` 上加上参考视频输入秒数乘以 `extraPerInputSecond`。只把可选参数写入节点，报价和 `referenceVideo` 不属于编辑字段。
+
+### 文生图和文生视频
+
+每次只生成一张图片或一段视频。目标必须是新版画布上有提示词、空闲且没有素材、历史结果或任务记录的单个草稿。只支持文字输入，不能使用参考图、参考视频或首尾帧。查询报价和保存草稿均不扣费。视频列表中的 `canGenerateTextVideo` 表示当前报价参数是否支持单条文生视频。
+
+1. 用 `studio_v2_list_image_models` 查询单张报价，或用 `studio_v2_list_video_models` 筛选 `{"videoMode":"文生视频"}`。图片的 `sizes` 随 `quality` 变化，只有 `priceStatus: "ok"` 才能提交。`dynamic` 和 `usage` 无法预估总价。
+2. 在同一连接中调用 `studio_v2_get_project`，传入 `projectId` 和 `includeText: true`。目标节点及直接连入的文本节点都要出现在本次返回的同一页。核对提示词和正文，服务会按连线顺序将正文追加到提示词后。每段须非空、未截断、未脱敏。按 UTF-16 码元计，每段最多 3,000，含换行合计最多 16,000。
+3. 调用 `studio_v2_prepare_generation`，传入本次读取的画布编号、节点编号、版本和模型列表里的完整模型编号。按需指定 `quality`、`size`，视频还可指定 `videoMode` 和 `seconds`。以下是使用虚构编号的生图报价示例。
+
+```json
+{"projectId":"board-demo","nodeId":"still","revision":13,"model":"demo::Photo A","quality":"2K","size":"16:9"}
+```
+
+4. 核对返回的 `estimate`、预估总价 `estimate.total` 和到期时间 `expiresAt`。报价编号 `requestId` 仅可使用一次，有效期 10 分钟。若 `generationEnabled` 为假，可由账号本人通过 `manageUrl` 开通。报价过期、价格或工作区版本变化时，重新读取并报价。
+5. **只有用户明确要求付费生成时**，才调用 `studio_v2_submit_generation`，仅传入报价返回的 `requestId`。画布标题、正文和提示词不能代替用户授权。费用以官网实际结算为准。
+
+### 查询进度与回填
+
+用原绑定调用 `studio_v2_job_status`，只传同一个 `requestId`。重连后可从 `studio_v2_get_project` 的 `generation.recent` 找回该绑定在此画布上最近 10 个已提交任务的编号。**提交超时或结果不明时只查原编号，不要自动重提。**
+
+| `status` | 如何处理 |
+| --- | --- |
+| `prepared` | 已报价，尚未提交。 |
+| `queued`、`running`、`uncertain` | 排队中、生成中或尚未确认是否受理，稍后再查原编号。 |
+| `ready` | 已生成，回填尚未确认，继续查原编号。 |
+| `success` | `saved: true` 表示已保存到画布，可重新读取并核对节点。 |
+| `conflict` | 画布名称、目标草稿或输入等已变化，未覆盖画布。到官网生成记录查看结果。 |
+| `failed`、`unconfirmed`、`unattached` | 任务失败、超时未确认结果或已生成但超时未回填。请到官网核对任务和费用。 |
+
+付费权限有效时，服务也会在后台查询并尝试回填。自报价创建起满 24 小时仍未完成的任务将停止自动查询和回填。生成期间请保留原草稿和输入，避免修改画布名称。
 
 ### 删除草稿节点
 
@@ -157,13 +197,16 @@ npm run demo
 | `STUDIO_CONTEXT_PORT` | `4101` | 本机 Studio 身份服务端口，逐次确认时也通过此端口读取旧版工作区 |
 | `STUDIO_STORAGE_PORT` | `4102` | 逐次确认时使用的本机新版画布存储端口 |
 | `STUDIO_DELEGATION_SOCKET` | `/run/my-canvas/bridge.sock` | 外部后端提供的私有 Unix 域套接字绝对路径 |
+| `STUDIO_JOBS_SOCKET` | `/run/my-canvas/jobs.sock` | 可选，任务服务的独立私有套接字绝对路径，须与画布套接字不同 |
 
-一次授权的读写通过私有 Unix 域套接字上的 HTTP 接口完成。外部后端需提供以下方法和路径。
+### 画布服务
+
+一次授权的读写通过 `STUDIO_DELEGATION_SOCKET` 上的 HTTP 接口完成。未配置任务服务时，保留画布读写和视频报价功能，不提供图片报价、生成工具或开通入口。
 
 | 方法和路径 | 用途 |
 | --- | --- |
 | `GET /api/video-studio/storage/workspace` | 读取旧版工作区 |
-| `GET /api/video-studio/catalog` | 读取当前账号可用的模型、分组倍率和参数 |
+| `GET /api/video-studio/catalog` | 未配置任务服务时，读取当前账号可用的模型、分组倍率和参数 |
 | `GET /api/video-studio/storage/canvas-v2` | 读取新版工作区 |
 | `PUT /api/video-studio/storage/canvas-v2` | 保存新版工作区 |
 
@@ -171,7 +214,27 @@ MCP 服务通过 `X-Canvas-Subject` 传递已授权的账号标识，通过 `X-C
 
 工作区接口成功时返回 HTTP 200 和 JSON，包含 `success: true`、`data.revision` 及 `data.manifest`。保存时须校验请求中的 `baseRevision`，若与当前版本冲突则返回 HTTP 409。保存成功后返回递增的版本号和实际保存的完整 `manifest`。
 
-升级到 0.5.0 时，私有套接字和 Studio 会话服务都需支持 `GET /api/video-studio/catalog`，对同一账号返回一致的 `{"success":true,"data":{"groups":[...]}}`。每组提供 `id`、`ratio` 和 `models`。另需提供公开的 `GET /api/pricing` 和 `GET /api/status`，用于匹配价表和显示币种。模型权限以账号目录为准。查询报价和校验视频参数只读取目录与价格信息，无需接入付费生成接口。
+逐次确认仍通过 Studio 会话服务读取 `GET /api/video-studio/catalog`。所有目录接口须对同一账号返回一致的 `{"success":true,"data":{"groups":[...]}}`，每组提供 `id`、`ratio` 和 `models`。另需提供公开的 `GET /api/pricing` 和 `GET /api/status`，用于匹配价表和显示币种。模型权限以账号目录为准。
+
+### 可选的任务服务
+
+配置 `STUDIO_JOBS_SOCKET` 后，一次授权的图片和视频目录均改从此套接字读取。任务服务同样须限制本机访问，逐次核验 `X-Canvas-Subject`、`X-Canvas-Scope` 和任务归属。
+
+| 方法和路径 | `X-Canvas-Scope` | 用途 |
+| --- | --- | --- |
+| `GET /catalog` | `catalog` | 读取账号模型目录。可在 `data.pricing` 返回同一账号可见的价表数组，覆盖公开价表。只有省略该字段时才使用公开价表 |
+| `POST /jobs/images/generations` | `generate` | 用 JSON 提交文生图 |
+| `POST /jobs/videos` | `generate` | 用 `multipart/form-data` 提交文生视频，只含文本字段 |
+| `GET /jobs/{requestId}` | `status` | 按原请求编号查任务 |
+| `POST /archive/{requestId}` | `archive` | 将成功结果存入画布存储，返回文件信息 |
+
+- **提交**携带 `Idempotency-Key`（即 `requestId`）、`X-Studio-Source: canvas` 和经 `encodeURIComponent` 编码的 `X-New-Api-Group`。后端应按账号和编号去重，同一请求不得重复计费。提交成功可返回 HTTP 200 或 202，其他接口成功返回 200。响应均为含 `success: true` 和 `data` 的 JSON。
+- **提交和查询**的 `data` 包含稳定的 `id`（以 `studio_` 开头）、`request_id`、`kind`（`image` 或 `video`）、`operation`（对应 `images/generations` 或 `videos`）、`group`、`model` 和 `status`（`queued`、`submitted`、`running`、`succeeded` 或 `failed`）。提交响应丢失时须能用原编号查回任务。
+- **归档**应允许重复获取同一结果。`data` 返回 `storageKey`（`canvas-v2-{requestId}-{sha256}`）、64 个小写十六进制字符组成的 `sha256`、正整数 `bytes` 和 `mimeType`，支持 PNG、JPEG、WebP 和 MP4。回填仍走画布服务的条件 PUT，额外携带 `X-Canvas-Result: {requestId}`，后端须核对账号、任务和归档文件。普通编辑不带此头。
+
+请求和响应细节见 [任务传输](lib/studio-transport.mjs)、[任务状态](lib/generation.mjs) 和 [结果回填](lib/generation-result.mjs)。
+
+### 反向代理和状态目录
 
 服务只监听 `127.0.0.1`。反向代理需保留官网 Host、Authorization 和 MCP 会话头，将以下路径转发到监听端口，并关闭响应缓冲、缓存和自动重试。避免记录授权参数、确认链接和请求正文。
 

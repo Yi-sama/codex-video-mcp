@@ -8,6 +8,7 @@ import {createProvider,validRedirectUri} from './oauth.mjs';
 import {createApprovals} from './approval.mjs';
 import {executeApproved} from './endpoint.mjs';
 import {createUndo} from './lib/undo.mjs';
+import {createGeneration} from './lib/generation.mjs';
 import {join} from 'node:path';
 
 const prefix='/canvas-oauth';
@@ -19,6 +20,8 @@ export function createApp({origin,db,clientSecretKey,site}) {
   const direct=a=>provider.direct(a.subject,a.grantId,a.clientId);
   const workspace=site.directWorkspace;
   const undo=createUndo(db);
+  const generation=workspace?.jobs && typeof workspace.videoCatalog==='function' && createGeneration({db,workspace,origin,
+    allowed:a=>a.writable && direct(a) && provider.paid(a.subject,a.grantId,a.clientId)});
   const queue=createApprovals({origin,active,db,secret:clientSecretKey,
     execute:(...args)=>executeApproved(...args,undo)});
   const base=origin+prefix,methods=['none','client_secret_post'];
@@ -30,7 +33,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
     token_endpoint_auth_methods_supported:methods,revocation_endpoint_auth_methods_supported:methods
   };
   const {app,close}=createCanvasService({resourceUrl:origin+'/mcp',oauthMetadata:metadata,
-    verifier:provider,approvals:{queue,active,direct,workspace,undo}});
+    verifier:provider,approvals:{queue,active,direct,workspace,undo,generation}});
   app.set('trust proxy','loopback');
   app.get('/.well-known/oauth-protected-resource',(_req,res)=>res.set('Access-Control-Allow-Origin','*').json({
     resource:origin+'/mcp',authorization_servers:[metadata.issuer],scopes_supported:metadata.scopes_supported,
@@ -59,7 +62,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
   app.use(prefix+'/revoke',revocationHandler({provider}));
   app.get(prefix+'/health',(_req,res)=>{
     db.prepare('SELECT 1 FROM oauth_config').get();
-    res.json({service:'yisama-canvas',version:'0.6.0',ok:true});
+    res.json({service:'yisama-canvas',version:'0.7.0',ok:true});
   });
   for(const route of ['','/manage','/consent','/confirm'])app.get(prefix+route,(_req,res)=>res.sendFile(join(web,'index.html'),{cacheControl:false}));
   for(const file of ['portal.js','portal.css'])app.get(prefix+'/'+file,(_req,res)=>res.sendFile(join(web,file),{cacheControl:false}));
@@ -77,19 +80,34 @@ export function createApp({origin,db,clientSecretKey,site}) {
     catch(e){return res.sendStatus(e.message==='SIGN_IN'?401:503)}
     const {subject,name}=context;
     const account={subject,name};
-    if(['consent','decide','revoke','enableDirect'].includes(op) && shown!==subject)return res.status(409).json({error:'account_changed'});
+    if(['consent','decide','revoke','enableDirect','setGeneration'].includes(op) && shown!==subject)return res.status(409).json({error:'account_changed'});
     try {
       if(op==='describe'){
         const pending=provider.pending(flow);
-        return pending?res.json({account,pending}):res.sendStatus(410);
+        return pending?res.json({account,pending,...(generation && {generationAvailable:true})}):res.sendStatus(410);
       }
       if((op==='enableDirect'||(op==='consent'&&choice!=='deny'&&mode==='direct')) &&
         (typeof workspace?.read!=='function'||typeof workspace?.write!=='function'))return res.sendStatus(503);
-      if(op==='consent')return res.json({redirect:provider.decide(flow,subject,choice,mode)});
+      if(op==='consent'){
+        const paid=req.body.generation;
+        if(paid!==undefined && (typeof paid!=='boolean'||(paid&&!generation)))return res.sendStatus(400);
+        return res.json({redirect:provider.decide(flow,subject,choice,mode,paid)});
+      }
+      if(op==='setGeneration' && typeof id==='string' && typeof allow==='boolean'){
+        if(allow&&!generation)return res.sendStatus(503);
+        return provider.setGeneration(subject,id,allow)?res.json({generation:allow}):res.sendStatus(410);
+      }
       if(op==='enableDirect' && typeof id==='string' && mode==='direct'){
         return provider.enableDirect(subject,id)?res.json({mode:'direct'}):res.sendStatus(410);
       }
-      if(op==='manage')return res.json({account,grants:provider.grants(subject)});
+      if(op==='manage'){
+        const grants=provider.grants(subject);
+        for(const g of grants) {
+          const enabled=provider.paid(subject,g.id,g.clientId);
+          if(generation || enabled)g.generation=enabled;
+        }
+        return res.json({account,grants,...(generation && {generationAvailable:true})});
+      }
       if(op==='revoke' && typeof id==='string')return res.json({revoked:provider.revokeGrant(subject,id)});
       if(op==='operation'){
         const pending=queue.website(subject,id);
@@ -119,5 +137,5 @@ export function createApp({origin,db,clientSecretKey,site}) {
     if(res.headersSent){res.end();return}
     res.status(err.status===413?413:err.status===400?400:500).json({error:'request_failed'});
   });
-  return {app,close:async()=>{queue.close();await close()}};
+  return {app,close:async()=>{queue.close();await generation?.close();await close()}};
 }

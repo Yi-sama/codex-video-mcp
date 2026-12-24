@@ -13,7 +13,10 @@ const scope='canvas:read canvas:write', subject='42';
 const list='studio_v2_list_projects', get='studio_v2_get_project';
 const create='studio_v2_create_project', edit='studio_v2_edit_project', result='canvas_operation_result';
 const quote='studio_v2_list_video_models';
+const imageQuote='studio_v2_list_image_models',prepare='studio_v2_prepare_generation';
+const submit='studio_v2_submit_generation',status='studio_v2_job_status';
 const selection={model:'demo::Clip A',seconds:10,quality:'720p',size:'9:16',videoMode:'文生视频'};
+const imageSelection={model:'demo::Photo A',quality:'2K',size:'16:9'};
 
 function videoSource() {
   const video={resolutions:['720p'],durations:[5,10],aspect_ratios:['16:9','9:16'],modes:['text']};
@@ -37,7 +40,7 @@ function seedBoard(state,projectId) {
 }
 
 // Exercise OAuth and the SDK over loopback, with separate browser and direct adapters.
-async function fixture(t,{choice='write',legacy=false,plan,catalog}={}) {
+async function fixture(t,{choice='write',legacy=false,plan,catalog,jobs,generation=false}={}) {
   const db=new DatabaseSync(':memory:');
   const siteToken=randomBytes(32).toString('base64url');
   const events=[], hooks={}, state={revision:0,manifest:null};
@@ -51,6 +54,7 @@ async function fixture(t,{choice='write',legacy=false,plan,catalog}={}) {
   };
   const directWorkspace={
     plan,
+    ...(jobs && {jobs}),
     ...(catalog && {videoCatalog:videoCatalog('catalog')}),
     async read(actor,signal,action) {
       assert.equal(actor.subject,subject);
@@ -85,9 +89,11 @@ async function fixture(t,{choice='write',legacy=false,plan,catalog}={}) {
   }};
   const {app,close}=createApp({origin,db,site,clientSecretKey:randomBytes(32)});
   const listener=app.listen(0,'127.0.0.1');
+  const peers=[];
   let client;
   t.after(async()=>{
     try {
+      await Promise.all(peers.map(peer=>peer.close()));
       await client?.close();
       await close();
     } finally {
@@ -119,7 +125,8 @@ async function fixture(t,{choice='write',legacy=false,plan,catalog}={}) {
     const auth=await request('authorize?'+params);
     assert.equal(auth.status,303);
     const flow=new URL(auth.headers.get('location')).searchParams.get('flow');
-    const {redirect}=await ui({op:'consent',flow,choice,...(!legacy && {mode:'direct'})});
+    if(jobs)assert.equal((await ui({op:'describe',flow})).generationAvailable,true);
+    const {redirect}=await ui({op:'consent',flow,choice,...(!legacy && {mode:'direct'}),...(generation && {generation:true})});
     const code=new URL(redirect).searchParams.get('code');
     const exchange=await request('token',{method:'POST',body:new URLSearchParams({
       client_id,code,code_verifier,redirect_uri,resource,grant_type:'authorization_code'
@@ -131,13 +138,21 @@ async function fixture(t,{choice='write',legacy=false,plan,catalog}={}) {
   }
   const original=await authorize();
   const {grants:[grant]}=await ui({op:'manage'});
-  async function reconnect({newGrant=false}={}) {
-    await client?.close();
-    const token=newGrant?await authorize():original;
-    client=new Client({name:'direct',version:'1'});
-    await client.connect(new StreamableHTTPClientTransport(new URL('/mcp',base),{
+  async function connect(token) {
+    const connection=new Client({name:'direct',version:'1'});
+    await connection.connect(new StreamableHTTPClientTransport(new URL('/mcp',base),{
       requestInit:{headers:{Authorization:'Bearer '+token}}
     }));
+    return connection;
+  }
+  async function peer() {
+    const connection=await connect(original);
+    peers.push(connection);
+    return connection;
+  }
+  async function reconnect({newGrant=false}={}) {
+    await client?.close();
+    client=await connect(newGrant?await authorize():original);
   }
   await reconnect();
   const call=(name,args={})=>client.callTool({name,arguments:args});
@@ -154,12 +169,12 @@ async function fixture(t,{choice='write',legacy=false,plan,catalog}={}) {
     return error;
   }
   const receipts=()=>db.prepare('SELECT count(*) AS n FROM canvas_approvals').get().n;
-  return {ui,events,hooks,state,grant,get client(){return client},reconnect,success,failure,receipts};
+  return {ui,events,hooks,state,grant,get client(){return client},peer,reconnect,success,failure,receipts};
 }
 
 test('direct access lists, creates, reads and edits without approval requests',async t=>{
   const {client,success,failure,events,receipts}=await fixture(t);
-  assert.equal(client.getServerVersion().version,'0.6.0');
+  assert.equal(client.getServerVersion().version,'0.7.0');
   assert.match(client.getInstructions(),/direct access/i);
   const {tools}=await client.listTools();
   assert.deepEqual(tools.map(tool=>tool.name).sort(),[list,get,create,edit,result].sort());
@@ -195,6 +210,292 @@ test('direct read-only consent still limits tools and denies writes',async t=>{
   await failure(edit,{},'NO_PERMISSION');
   assert.deepEqual(events,['read']);
   assert.equal(receipts(),0);
+});
+
+// OAuth and MCP exercise their real loopback transports. Studio jobs and
+// private file receipts are synthetic and never leave this test process.
+async function generationFixture(t,options={}) {
+  const catalog=videoSource();
+  const image={resolutions:['1K','2K'],aspect_ratios:['1:1','16:9'],counts:[1]};
+  catalog.catalog.groups.push({id:'images',ratio:2,models:[
+    {id:imageSelection.model,capabilities:['image'],parameters:{image}}
+  ]});
+  catalog.pricing.data.push({model_name:imageSelection.model,enable_groups:['images'],quota_type:1,model_price:0.04});
+  const submissions=[],polls=[],archives=[],jobs=new Map();
+  const check=(actor,signal)=>{
+    assert.equal(actor.subject,subject);
+    assert.equal(actor.writable,true);
+    signal.throwIfAborted();
+  };
+  const adapter={
+    async submit(actor,request,signal){
+      check(actor,signal);
+      submissions.push(structuredClone(request));
+      const {requestId,kind,group,fields}=request;
+      const job={id:'studio_demo',request_id:requestId,model:fields.model,kind,group,
+        operation:kind==='image'?'images/generations':'videos',status:'queued'};
+      jobs.set(requestId,job);
+      await f.hooks.afterSubmit?.();
+      return structuredClone(job);
+    },
+    async status(actor,requestId,signal){
+      check(actor,signal);
+      polls.push(requestId);
+      await f.hooks.onStatus?.();
+      return structuredClone(jobs.get(requestId));
+    },
+    async archive(actor,requestId,signal){
+      check(actor,signal);
+      const job=jobs.get(requestId);
+      assert.equal(job.status,'succeeded');
+      archives.push(requestId);
+      const sha256='c'.repeat(64),mimeType=job.kind==='image'?'image/png':'video/mp4';
+      return {mimeType,bytes:3604,sha256,storageKey:'canvas-v2-'+requestId+'-'+sha256};
+    }
+  };
+  const f=await fixture(t,{...options,plan:homePlan,catalog,jobs:adapter});
+  const projectId='story',board=seedBoard(f.state,projectId);
+  board.nodes[0].metadata.prompt='A wave crosses the beach';
+  board.nodes.push({id:'still',type:'image',metadata:{status:'idle',prompt:'A quiet shore'}});
+  const read=(args={})=>f.success(get,{projectId,includeText:true,...args});
+  const draft=kind=>({projectId,revision:f.state.revision,...(kind==='image'
+    ? {nodeId:'still',...imageSelection} : {nodeId:'clip',...selection})});
+  const setGeneration=allow=>f.ui({op:'setGeneration',id:f.grant.id,allow});
+  const prepareImage=async()=>{
+    await read();
+    const {requestId}=await f.success(prepare,draft('image'));
+    return {requestId};
+  };
+  return {...f,read,draft,submissions,polls,archives,jobs,setGeneration,prepareImage,catalog,board};
+}
+
+test('image pricing stays read-only and billing tools need a direct write grant',async t=>{
+  for(const options of [{choice:'read'},{legacy:true}]){
+    const {client,success,failure,ui,grant,draft,submissions,archives}=await generationFixture(t,options);
+    const {tools}=await client.listTools();
+    assert.equal(tools.find(tool=>tool.name===imageQuote).annotations.readOnlyHint,true);
+    assert.equal(tools.some(tool=>[prepare,submit,status].includes(tool.name)),false);
+    await failure(prepare,draft('image'),'NO_PERMISSION');
+    await ui({op:'setGeneration',id:grant.id,allow:true},410);
+    let page=await success(imageQuote,imageSelection);
+    if(options.legacy){
+      assert.equal(page.status,'pending');
+      const {id}=page;
+      const {pending}=await ui({op:'operation',id});
+      assert.equal(pending.action.name,imageQuote);
+      assert.equal(pending.action.writing,false);
+      await ui({op:'decide',id,allow:true});
+      page=await success(result,{id});
+    }
+    assert.equal(page.models[0].estimate.total,'$0.08');
+    assert.deepEqual(submissions,[]);
+    assert.deepEqual(archives,[]);
+  }
+});
+
+test('generation preparation needs the exact draft and prompt from the current connection',async t=>{
+  const {read,draft,failure,reconnect,submissions,state}=await generationFixture(t);
+  const args=draft('image'),before=structuredClone(state);
+  await failure(prepare,args,'REFRESH_REQUIRED');
+  await read({includeText:false});
+  await failure(prepare,args,'REFRESH_REQUIRED');
+  const page=await read({limit:1});
+  assert.equal(page.nodes[0].id,'clip');
+  await failure(prepare,args,'REFRESH_REQUIRED');
+  await read();
+  await reconnect();
+  await failure(prepare,args,'REFRESH_REQUIRED');
+  assert.deepEqual(submissions,[]);
+  assert.deepEqual(state,before);
+});
+
+for(const kind of ['image','video'])test(`direct ${kind} generation charges once and saves only a successful result`,async t=>{
+  const f=await generationFixture(t);
+  const {client,read,draft,success,failure,ui,grant,setGeneration,submissions,archives,jobs,state,events,receipts}=f;
+  const {tools}=await client.listTools();
+  for(const name of [imageQuote,prepare,submit,status])assert.ok(tools.some(tool=>tool.name===name),name);
+  const management=await ui({op:'manage'});
+  assert.equal(management.generationAvailable,true);
+  assert.equal(grant.generation,false);
+  const args=draft(kind),before=structuredClone(state);
+  const prices=kind==='image'?await success(imageQuote,imageSelection):await success(quote,selection);
+  const page=await read();
+  const original=page.nodes.find(node=>node.id===args.nodeId);
+  const prepared=await success(prepare,args);
+  assert.equal(prepared.kind,kind);
+  assert.equal(prepared.generationEnabled,false);
+  assert.equal(prepared.estimate.total,prices.models[0].estimate.total);
+  const {requestId}=prepared,receipt={requestId};
+  assert.ok(requestId);
+  await failure(submit,receipt,'GENERATION_PERMISSION_REQUIRED');
+  assert.deepEqual(submissions,[]);
+  assert.deepEqual(state,before);
+  await setGeneration(true);
+  assert.equal((await ui({op:'manage'})).grants[0].generation,true);
+  await success(submit,receipt);
+  await success(submit,receipt);
+  assert.equal(submissions.length,1);
+  const sent=submissions[0];
+  assert.equal(sent.requestId,requestId);
+  assert.equal(sent.kind,kind);
+  assert.equal(sent.group,kind==='image'?'images':'video');
+  assert.equal(sent.fields.model,args.model);
+  assert.equal(sent.fields.prompt,original.prompt);
+  assert.equal(sent.fields.aspect_ratio,args.size);
+  assert.equal(sent.fields.resolution,args.quality);
+  if(kind==='image')assert.equal(sent.fields.n,1);
+  else assert.equal(Number(sent.fields.seconds),args.seconds);
+  assert.equal((await success(status,receipt)).status,'queued');
+  assert.deepEqual(archives,[]);
+  assert.deepEqual(state,before);
+
+  jobs.get(requestId).status='succeeded';
+  const saved=await success(status,receipt);
+  assert.equal(saved.status,'success');
+  assert.equal(saved.saved,true);
+  assert.equal((await success(status,receipt)).saved,true);
+  assert.equal(state.revision,before.revision+1);
+  assert.equal(events.filter(event=>event==='write').length,1);
+  assert.deepEqual(archives,[requestId]);
+  assert.equal(submissions.length,1);
+  const entry=state.manifest.canvas.projects[0],src='local:'+requestId;
+  assert.equal(entry.files.length,1);
+  assert.equal(entry.files[0].src,src);
+  assert.equal(entry.files[0].asset.type,kind);
+  const metadata=entry.book.projects[0].nodes.find(node=>node.id===args.nodeId).metadata;
+  assert.equal(metadata.content,src);
+  assert.equal(metadata.model,args.model);
+  assert.equal(metadata.prompt,original.prompt);
+  const after=await read({includeText:false});
+  const node=after.nodes.find(n=>n.id===args.nodeId);
+  assert.equal(node.status,'success');
+  assert.equal(node.hasContent,true);
+  assert.doesNotMatch(JSON.stringify({after,saved}),/local:|canvas-v2-|storageKey|sha256/);
+  assert.equal(receipts(),0);
+});
+
+test('paid consent on binding can be disabled before an already prepared submission',async t=>{
+  const {read,draft,success,failure,grant,setGeneration,submissions,state}=await generationFixture(t,{generation:true});
+  assert.equal(grant.generation,true);
+  await read();
+  const prepared=await success(prepare,draft('image'));
+  assert.equal(prepared.generationEnabled,true);
+  await setGeneration(false);
+  await failure(submit,{requestId:prepared.requestId},'GENERATION_PERMISSION_REQUIRED');
+  assert.deepEqual(submissions,[]);
+  assert.equal(state.revision,3);
+});
+
+test('a price change or a changed prompt invalidates the prepared generation before dispatch',async t=>{
+  const {prepareImage,success,failure,catalog,board,events,submissions}=await generationFixture(t,{generation:true});
+  const receipt=await prepareImage();
+  catalog.pricing.data.find(rate=>rate.model_name===imageSelection.model).model_price=0.09;
+  await failure(submit,receipt,'GENERATION_PRICE_CHANGED');
+  assert.equal((await success(imageQuote,imageSelection)).models[0].estimate.total,'$0.18');
+  const updated=await prepareImage();
+  // Even if the storage revision is unchanged, a new prompt needs a new quote.
+  board.nodes.find(node=>node.id==='still').metadata.prompt='Someone else edited this prompt';
+  await failure(submit,updated,'STALE_REVISION');
+  assert.deepEqual(submissions,[]);
+  assert.equal(events.includes('write'),false);
+});
+
+test('disabling paid access during a quote recheck or a job lookup stops the next action',async t=>{
+  const {prepareImage,success,failure,hooks,setGeneration,submissions,polls,archives,jobs,state}=
+    await generationFixture(t,{generation:true});
+  const receipt=await prepareImage();
+  hooks.onCatalog=()=>setGeneration(false);
+  await failure(submit,receipt,'GENERATION_PERMISSION_REQUIRED');
+  assert.deepEqual(submissions,[]);
+  hooks.onCatalog=undefined;
+  await setGeneration(true);
+  await success(submit,receipt);
+  jobs.get(receipt.requestId).status='succeeded';
+  hooks.onStatus=()=>setGeneration(false);
+  await failure(status,receipt,'GENERATION_PERMISSION_REQUIRED');
+  await failure(status,receipt,'GENERATION_PERMISSION_REQUIRED');
+  assert.deepEqual(polls,[receipt.requestId]);
+  assert.deepEqual(archives,[]);
+  assert.equal(state.revision,3);
+});
+
+test('an accepted job with a lost response recovers by request ID, including a lost save response',async t=>{
+  const {prepareImage,hooks,success,reconnect,jobs,submissions,archives,state,events}=await generationFixture(t,{generation:true});
+  const receipt=await prepareImage();
+  hooks.afterSubmit=()=>{throw new DOMException('Lost response','TimeoutError')};
+  const uncertain=await success(submit,receipt);
+  assert.equal(uncertain.status,'uncertain');
+  assert.equal(uncertain.requestId,receipt.requestId);
+  assert.equal((await success(submit,receipt)).status,'uncertain');
+  assert.equal(submissions.length,1);
+  await reconnect();
+  assert.equal((await success(status,receipt)).status,'queued');
+  jobs.get(receipt.requestId).status='succeeded';
+  hooks.afterSave=()=>{throw new DOMException('Lost acknowledgement','TimeoutError')};
+  const pending=await success(status,receipt);
+  assert.equal(pending.saved,false);
+  assert.equal(state.revision,4);
+  const recovered=await success(status,receipt);
+  assert.equal(recovered.saved,true);
+  assert.equal(recovered.revision,4);
+  assert.equal((await success(submit,receipt)).status,'success');
+  assert.deepEqual(archives,[receipt.requestId]);
+  assert.equal(events.filter(e=>e==='write').length,1);
+  assert.equal(submissions.length,1);
+});
+
+test('concurrent duplicate generation requests across two SDK sessions dispatch just once',{timeout:10000},async t=>{
+  const {prepareImage,peer,hooks,success,failure,submissions}=await generationFixture(t,{generation:true});
+  const other=await peer(),receipt=await prepareImage(),alternate=await prepareImage();
+  const entered=Promise.withResolvers(),release=Promise.withResolvers();
+  hooks.afterSubmit=()=>{entered.resolve();return release.promise};
+  const first=success(submit,receipt);
+  let concurrent;
+  try{
+    await Promise.race([entered.promise,first.then(()=>assert.fail('Submission did not reach Studio'))]);
+    concurrent=other.callTool({name:submit,arguments:receipt});
+    await failure(submit,receipt,'OPERATION_IN_PROGRESS');
+  }finally{release.resolve()}
+  const [a,b]=await Promise.all([first,concurrent]);
+  assert.equal(a.status,'queued');
+  assert.deepEqual(b.structuredContent,a);
+  await failure(submit,alternate,'GENERATION_NOT_FOUND');
+  assert.equal(submissions.length,1);
+});
+
+test('job receipts are scoped to one grant and become inaccessible after removal',async t=>{
+  const {prepareImage,success,failure,ui,grant,reconnect,polls,submissions}=await generationFixture(t,{generation:true});
+  const receipt=await prepareImage();
+  await success(submit,receipt);
+  await reconnect({newGrant:true});
+  await failure(status,receipt,'GENERATION_NOT_FOUND');
+  await failure(submit,receipt,'GENERATION_NOT_FOUND');
+  await reconnect();
+  assert.equal((await success(status,receipt)).status,'queued');
+  assert.equal((await ui({op:'revoke',id:grant.id})).revoked,true);
+  await assert.rejects(success(status,receipt),{code:401});
+  assert.deepEqual(polls,[receipt.requestId]);
+  assert.equal(submissions.length,1);
+});
+
+for(const outcome of ['failed','conflict'])test(`generation outcome ${outcome} preserves the current workspace`,async t=>{
+  const {read,draft,success,state,jobs,submissions,archives,events}=await generationFixture(t,{generation:true});
+  await read();
+  const {requestId}=await success(prepare,draft('image'));
+  await success(submit,{requestId});
+  if(outcome==='conflict'){
+    state.revision++;
+    state.manifest.canvas.projects[0].book.projects[0].title='External edit';
+  }
+  jobs.get(requestId).status=outcome==='failed'?'failed':'succeeded';
+  const current=structuredClone(state);
+  const result=await success(status,{requestId});
+  assert.equal(result.status,outcome);
+  assert.notEqual(result.saved,true);
+  assert.equal(submissions.length,1);
+  assert.equal(events.includes('write'),false);
+  if(outcome==='failed')assert.deepEqual(archives,[]);
+  assert.deepEqual(state,current);
 });
 
 test('an open connection picks up an upgrade but old receipts cannot replace a direct read',async t=>{

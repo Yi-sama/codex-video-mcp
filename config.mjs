@@ -24,5 +24,8 @@ export function serverConfig(env=process.env) {
   if(!delegationSocket || !isAbsolute(delegationSocket) || delegationSocket.includes('\0')) {
     throw Error('Set STUDIO_DELEGATION_SOCKET to the private account service socket path');
   }
-  return {origin,state,listenPort,contextPort,storagePort,delegationSocket};
+  const jobsSocket=env.STUDIO_JOBS_SOCKET;
+  if (jobsSocket!==undefined && (!isAbsolute(jobsSocket)||jobsSocket.includes('\0')||jobsSocket===delegationSocket))
+    throw Error('Set STUDIO_JOBS_SOCKET to the separate private jobs socket');
+  return {origin,state,listenPort,contextPort,storagePort,delegationSocket,...(jobsSocket && {jobsSocket})};
 }

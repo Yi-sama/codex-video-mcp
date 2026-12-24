@@ -148,7 +148,7 @@ test('an unavailable or malformed classic snapshot never yields a partial confir
 });
 
 const delegated={...actor,grantId:'test-grant',clientId:'test-client'};
-async function socketFixture(t,...responses) {
+async function localPipe(t,...responses) {
   const calls=[];
   const name='canvas-'+randomUUID();
   const delegationSocket=process.platform==='win32'?'\\\\.\\pipe\\'+name:join(tmpdir(),name+'.sock');
@@ -157,13 +157,20 @@ async function socketFixture(t,...responses) {
     req.setEncoding('utf8');
     for await (const chunk of req)body+=chunk;
     calls.push({path:req.url,method:req.method,headers:req.headers,body});
-    const response=responses.shift()??failure(500);
+    const response=responses.shift();
+    if(response===null)return res.destroy();
+    if(!response)return res.writeHead(500).end();
     res.writeHead(response.status,{'Content-Type':'application/json'});
     res.end(await response.text());
   });
   server.listen(delegationSocket);
   await once(server,'listening');
   t.after(()=>new Promise(done=>{server.close(done);server.closeAllConnections()}));
+  return {socket:delegationSocket,calls};
+}
+
+async function socketFixture(t,...responses) {
+  const {socket:delegationSocket,calls}=await localPipe(t,...responses);
   const {directWorkspace}=studioSite({origin:'https://canvas.example',delegationSocket},
     ()=>assert.fail('Direct access must use the private socket'));
   return {workspace:directWorkspace,calls,signal:AbortSignal.timeout(5000)};
@@ -214,6 +221,157 @@ const videoSource={
   pricing:{data:[{model_name:'sample-video',enable_groups:['video']}]},
   site:{quota_display_type:'CNY',usd_exchange_rate:7}
 };
+
+async function jobsFixture(t,jobs=[],storage=[]) {
+  const backend=await localPipe(t,...jobs),workspace=await localPipe(t,...storage),calls=[];
+  const signal=AbortSignal.timeout(5000);
+  const site=studioSite({origin:'https://canvas.example',contextPort:4101,storagePort:4102,
+    delegationSocket:workspace.socket,jobsSocket:backend.socket},async (url,options)=>{
+    const path=new URL(url).pathname;
+    calls.push({path,headers:options.headers});
+    if(path==='/api/video-studio/context')return ok(user);
+    if(path===catalogPath)return ok(videoSource.catalog);
+    if(path===pricingPath)return ok(videoSource.pricing.data);
+    if(path===statusPath)return ok(videoSource.site);
+    assert.fail('Unexpected HTTP request');
+  });
+  return {site,home:site.directWorkspace,signal,calls,backend:backend.calls,storage:workspace.calls};
+}
+
+test('account-scoped prices are authoritative even when empty, and malformed prices fail closed',async t=>{
+  const pricing=[{model_name:'private-video',enable_groups:['specific']}];
+  const {home,signal,calls}=await jobsFixture(t,[pricing,[],null,{}].map(pricing=>ok({...videoSource.catalog,pricing})));
+  for(const data of [pricing,[]])assert.deepEqual(await home.videoCatalog(delegated,signal),{...videoSource,pricing:{data}});
+  for(let i=0;i<2;i++)await assert.rejects(home.videoCatalog(delegated,signal),{message:'VIDEO_CATALOG_UNAVAILABLE'});
+  assert.deepEqual(calls.map(c=>c.path),[statusPath,statusPath]);
+});
+
+test('jobs socket handles the direct catalog only and keeps confirmations on the browser route',async t=>{
+  const {home,site,calls,backend,storage,signal}=await jobsFixture(t,[ok(videoSource.catalog),failure(403)]);
+  const reader={...delegated,writable:false};
+  assert.deepEqual(await home.videoCatalog(reader,signal),videoSource);
+  assert.deepEqual(calls.map(c=>c.path),[pricingPath,statusPath]);
+  assert.equal(backend[0].path,'/catalog');
+  assert.equal(backend[0].method,'GET');
+  assert.equal(backend[0].headers['x-canvas-scope'],'catalog');
+  assert.equal(backend[0].headers['x-canvas-subject'],'42');
+  await assert.rejects(home.videoCatalog(reader,signal),{message:'NO_PERMISSION'});
+  assert.equal(calls.length,2);
+  const {workspace}=await site.authenticate('sample-session',signal);
+  assert.equal(workspace.jobs,undefined);
+  assert.deepEqual(await workspace.videoCatalog(actor,signal),videoSource);
+  assert.equal(calls[3].path,catalogPath);
+  assert.equal(calls[3].headers.Authorization,'Bearer sample-session');
+  for(const {headers,path} of calls)if([pricingPath,statusPath].includes(path))
+    assert.deepEqual(headers,{Host:'canvas.example',Accept:'application/json'});
+  assert.equal(backend.length,2);
+  assert.deepEqual(storage,[]);
+});
+
+test('direct jobs use exact Studio wire formats and account-scoped result receipts',async t=>{
+  const image=randomUUID(),video=randomUUID();
+  const group='Group / 100%';
+  const queued={request_id:image,status:'queued',id:'studio_image'};
+  const done={...queued,status:'succeeded'};
+  const next={request_id:video,status:'queued',id:'studio_video'};
+  const sha256='4'.repeat(64);
+  const media={storageKey:'canvas-v2-'+image+'-'+sha256,sha256,bytes:2048,mimeType:'image/png'};
+  const {home,signal,backend,storage,calls}=await jobsFixture(t,[
+    Response.json({success:true,data:queued},{status:202}),ok(done),ok(media),ok(next)
+  ]);
+  const fields={model:'sample-image',prompt:'Sample shore',n:1,aspect_ratio:'1:1'};
+  assert.deepEqual(await home.jobs.submit(delegated,{requestId:image,kind:'image',group,fields},signal),queued);
+  assert.deepEqual(await home.jobs.status(delegated,image,signal),done);
+  assert.deepEqual(await home.jobs.archive(delegated,image,signal),media);
+  const clip={model:'sample-video',prompt:'An incoming wave',seconds:4,generate_audio:false,watermark:true};
+  assert.deepEqual(await home.jobs.submit(delegated,{requestId:video,kind:'video',group,fields:clip},signal),next);
+  assert.deepEqual(backend.map(c=>[c.method,c.path,c.headers['x-canvas-scope']]),[
+    ['POST','/jobs/images/generations','generate'],['GET','/jobs/'+image,'status'],
+    ['POST','/archive/'+image,'archive'],['POST','/jobs/videos','generate']
+  ]);
+  for(const {headers} of backend) {
+    assert.equal(headers['x-canvas-subject'],'42');
+    assert.doesNotMatch(JSON.stringify(headers),/authorization|cookie|test-client|test-grant|sample-session/i);
+  }
+  for(const [call,id] of [[backend[0],image],[backend[3],video]]) {
+    assert.equal(call.headers['x-studio-source'],'canvas');
+    assert.equal(call.headers['idempotency-key'],id);
+    assert.equal(decodeURIComponent(call.headers['x-new-api-group']),group);
+  }
+  assert.equal(backend[0].headers['content-type'],'application/json');
+  assert.deepEqual(JSON.parse(backend[0].body),fields);
+  assert.equal(backend[1].body,'');
+  assert.equal(backend[2].body,'');
+  const type=backend[3].headers['content-type'];
+  assert.match(type,/^multipart\/form-data; boundary=/);
+  const form=await new Response(backend[3].body,{headers:{'Content-Type':type}}).formData();
+  assert.deepEqual([...form],Object.entries(clip).map(([key,value])=>[key,String(value)]));
+  assert.deepEqual(storage,[]);
+  assert.deepEqual(calls,[]);
+});
+
+test('rejections and uncertain billable submissions never retry or fall back to another service',async t=>{
+  const rejected=[failure(400),failure(403),failure(422),failure(429)];
+  const uncertain=[failure(408),failure(409),failure(503),null,new Response('invalid'),
+    ok({request_id:randomUUID()}),Response.json({success:false})];
+  const {home,signal,backend,storage,calls}=await jobsFixture(t,[...rejected,...uncertain]);
+  const request={kind:'image',group:'default',fields:{model:'sample',prompt:'test'}};
+  await assert.rejects(home.jobs.submit(delegated,{...request,requestId:randomUUID()},
+    AbortSignal.abort(Error('SUBMISSION_REJECTED'))),{message:'SUBMISSION_UNCERTAIN'});
+  assert.equal(backend.length,0);
+  for(const [items,message] of [[rejected,'SUBMISSION_REJECTED'],[uncertain,'SUBMISSION_UNCERTAIN']]) {
+    for(const _ of items) {
+      const requestId=randomUUID(),before=backend.length;
+      await assert.rejects(home.jobs.submit(delegated,{...request,requestId},signal),{message});
+      assert.equal(backend.length,before+1);
+      assert.equal(backend.at(-1).headers['idempotency-key'],requestId);
+    }
+  }
+  assert.deepEqual(storage,[]);
+  assert.deepEqual(calls,[]);
+});
+
+test('job and archive lookups refuse mismatched receipts and never expose backend errors',async t=>{
+  const id=randomUUID();
+  const {home,signal,backend}=await jobsFixture(t,[ok({request_id:randomUUID()}),
+    ok({storageKey:'unrelated',sha256:'4'.repeat(64)}),failure(403),new Response('private detail')]);
+  const unavailable={message:'GENERATION_UNAVAILABLE'};
+  await assert.rejects(home.jobs.status(delegated,id,signal),unavailable);
+  await assert.rejects(home.jobs.archive(delegated,id,signal),unavailable);
+  await assert.rejects(home.jobs.status(delegated,id,signal),{message:'NO_PERMISSION'});
+  await assert.rejects(home.jobs.archive(delegated,id,signal),unavailable);
+  assert.equal(backend.length,4);
+});
+
+test('result saves use a single conditional workspace PUT with no header on ordinary writes',async t=>{
+  const saved={revision:8,manifest:current.manifest};
+  const {home,signal,backend,storage}=await jobsFixture(t,[],[ok(saved),ok(saved),failure(409)]);
+  const body={baseRevision:7,manifest:current.manifest},id=randomUUID();
+  assert.deepEqual(await home.write(delegated,body,signal,id),saved);
+  assert.deepEqual(await home.write(delegated,body,signal),saved);
+  await assert.rejects(home.write(delegated,body,signal,id),{message:'STUDIO_CONFLICT'});
+  assert.deepEqual(storage.map(c=>c.headers['x-canvas-result']),[id,undefined,id]);
+  for(const {path,method,headers,body:raw} of storage) {
+    assert.deepEqual([method,path,headers['x-canvas-scope']],['PUT',v2Path,'write']);
+    assert.equal(headers['x-studio-workspace-writer'],'canvas-merge-v1');
+    assert.deepEqual(JSON.parse(raw),body);
+  }
+  assert.deepEqual(backend,[]);
+});
+
+test('jobs and result saves reject invalid identities and receipt paths before transport',async t=>{
+  const {home,backend,storage,signal}=await jobsFixture(t);
+  const body={baseRevision:7,manifest:current.manifest};
+  const apply=(a,id)=>[
+    home.jobs.submit(a,{requestId:id,kind:'image',group:'default',fields:{model:'sample',prompt:'test'}},signal),
+    home.jobs.status(a,id,signal),home.jobs.archive(a,id,signal),home.write(a,body,signal,id)
+  ];
+  for(const fields of [{writable:false},{grantId:''},{clientId:''},{subject:'-1'}])
+    await Promise.all(apply({...delegated,...fields},randomUUID()).map(p=>assert.rejects(p,{message:'NO_PERMISSION'})));
+  await Promise.all(apply(delegated,'../other').map(p=>assert.rejects(p,{message:'INVALID_ARGUMENTS'})));
+  assert.deepEqual(backend,[]);
+  assert.deepEqual(storage,[]);
+});
 
 // Only the delegated request crosses a real local pipe. Stub every fetch,
 // including both anonymous endpoints and the legacy identity service.

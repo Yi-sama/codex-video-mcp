@@ -111,6 +111,21 @@ test('legacy price requests show the query, need read consent only and never sug
   assert.doesNotMatch(panel.text,/demo::vertical|已保存到云端/);
 });
 
+test('image quotes use read consent and separate the query from paid generation',async()=>{
+  const args={model:'demo::image',quality:'2K',size:'16:9'};
+  const action={name:'studio_v2_list_image_models',writing:false,args};
+  const {panel,calls,buttons,click}=await portal([{account,pending:{...pending.pending,action}},
+    {status:'completed',writing:false,expiresAt}]);
+  assert.equal(panel.querySelectorAll('h1')[0].textContent,'查询图片模型和报价');
+  assert.match(panel.text,/demo::image · 2K · 16:9/);
+  assert.match(panel.text,/图片模型、可选参数和预估费用.*不会生成图片或扣费/);
+  assert.equal(panel.querySelectorAll('details')[0].open,false);
+  assert.deepEqual(buttons().map(b=>b.textContent),['拒绝','允许本次读取']);
+  await click('允许本次读取');
+  assert.deepEqual(calls,[{op:'operation',id:'request'},{op:'decide',id:'request',allow:true,subject:'42'}]);
+  assert.match(panel.text,/读取已完成/);
+});
+
 test('legacy confirmation distinguishes saved parameters, board and project renames',async()=>{
   const board={projectId:'board'};
   const preview=async action=>(await portal([{account,pending:{...pending.pending,action}}])).panel;
@@ -192,6 +207,9 @@ test('connection guide explains direct access and where to update existing grant
   assert.match(panel.text,/首页的项目.*旧版项目只读.*官网打开项目并导入新版.*重新列出项目/);
   assert.match(panel.text,/视频模型和报价.*调整视频参数.*重命名项目和画布/);
   assert.match(panel.text,/预估费用.*明确要求删除草稿节点.*撤销.*上一次编辑/);
+  assert.match(panel.text,/图片和视频模型的报价.*查询不扣费.*单独勾选.*默认关闭/);
+  assert.match(panel.text,/查询进度.*填回画布.*官网账号余额扣除.*无需再到网页确认.*随时.*关闭/);
+  assert.equal(panel.querySelectorAll('a').find(a=>a.textContent==='前往授权管理').href,'/canvas-oauth/manage');
   assert.doesNotMatch(panel.text,/每次读取和保存都需要/);
   assert.deepEqual(calls,[]);
 });
@@ -226,6 +244,114 @@ test('new consent describes direct access, defaults to read, and requires an exp
     assert.deepEqual(calls.slice(1),[{op:'consent',subject:'42',flow:'mock',choice,mode:'direct'}]);
     assert.deepEqual(redirects,[redirect]);
   }
+});
+
+const offered={account,generationAvailable:true,pending:{...writable,redirectUri}};
+const toggle=(box,checked)=>{box.checked=checked;box.change()};
+
+test('paid consent requires a separate opt-in, forces write and never accompanies denial',async()=>{
+  for(const choice of ['read','write','paid','deny']){
+    const {panel,calls,click}=await portal([offered,{redirect:redirectUri}],'/consent?flow=mock');
+    const [read,write,paid]=panel.querySelectorAll('input');
+    assert.ok(read.checked&&read.disabled);
+    assert.equal(write.checked,false);
+    assert.equal(paid.checked,false);
+    assert.match(panel.text,/图片和视频模型及报价.*查询不扣费.*付费生成图片和视频.*同时允许新建和编辑/);
+    assert.match(panel.text,/官网账号余额扣除.*每次生成无需再到网页确认.*随时.*关闭.*无法查询余额/);
+    if(choice==='write')toggle(write,true);
+    if(choice==='paid'||choice==='deny'){
+      toggle(paid,true);
+      assert.equal(write.checked,true);
+      assert.match(panel.text,/允许读写和付费生成/);
+    }
+    assert.deepEqual(calls,[{op:'describe',flow:'mock'}]);
+    await click({read:'允许只读访问',write:'允许读写访问',paid:'允许读写和付费生成',deny:'拒绝'}[choice]);
+    assert.deepEqual(calls.slice(1),[{op:'consent',subject:'42',flow:'mock',mode:'direct',
+      choice:choice==='paid'?'write':choice,...(choice==='paid'&&{generation:true})}]);
+  }
+});
+
+test('opting back out restores only the explicit edit choice, and removing write also clears paid access',async()=>{
+  const {panel,click,calls}=await portal([offered,{redirect:redirectUri}],'/consent?flow=mock');
+  const [,write,paid]=panel.querySelectorAll('input');
+  toggle(paid,true);toggle(paid,false);
+  assert.equal(write.checked,false);
+  assert.match(panel.text,/允许只读访问/);
+  toggle(write,true);toggle(paid,true);toggle(paid,false);
+  assert.equal(write.checked,true);
+  assert.match(panel.text,/允许读写访问/);
+  toggle(paid,true);toggle(write,false);
+  assert.equal(paid.checked,false);
+  await click('允许只读访问');
+  assert.deepEqual(calls[1],{op:'consent',subject:'42',flow:'mock',mode:'direct',choice:'read'});
+});
+
+test('read-only clients and installations without an explicit availability signal cannot opt in',async()=>{
+  for(const [app,flag] of [[client,true],[writable,false],[writable,'true'],[writable,undefined]]){
+    const reply={account,pending:{...app,redirectUri},generationAvailable:flag};
+    const {panel,click,calls}=await portal([reply,{redirect:redirectUri}],'/consent?flow=mock');
+    assert.equal(panel.querySelectorAll('input').length,app===client?1:2);
+    assert.doesNotMatch(panel.text,/允许付费生成|允许读写和付费生成/);
+    await click('允许只读访问');
+    assert.deepEqual(calls[1],{op:'consent',subject:'42',flow:'mock',choice:'read',mode:'direct'});
+  }
+});
+
+const direct={...writable,id:'direct',createdAt:1,mode:'direct',generation:false};
+const grants=(...grants)=>({account,generationAvailable:true,grants});
+
+test('management confirms the selected application before enabling and turns off without another confirmation',async()=>{
+  const other={...direct,id:'other',clientName:'其他应用',clientId:'other-editor'};
+  const before=grants(other,direct),after=grants(other,{...direct,generation:true});
+  const {panel,buttons,click,calls,prompts}=await portal([before,{},after,{},before],'/manage');
+  const select=()=>buttons().filter(b=>b.textContent==='开通付费生成')[1].click();
+  await select();
+  assert.match(panel.text,/测试用户.*为此应用开通付费生成/s);
+  assert.match(panel.text,/编辑应用\n应用编号 editor.*官网账号余额扣除.*每次生成无需再到网页确认.*随时.*关闭/s);
+  assert.doesNotMatch(panel.text,/其他应用/);
+  assert.deepEqual(buttons().map(b=>b.textContent),['取消','确认开通付费生成']);
+  await click('取消');
+  assert.deepEqual(calls,[{op:'manage'}]);
+  await select();
+  await Promise.all([click('确认开通付费生成'),click('确认开通付费生成')]);
+  assert.deepEqual(calls,[{op:'manage'},{op:'setGeneration',id:'direct',subject:'42',allow:true},{op:'manage'}]);
+  assert.match(panel.text,/其他应用.*付费生成未开通.*编辑应用.*付费生成已开通/);
+  await click('关闭付费生成');
+  assert.deepEqual(calls.slice(3),[{op:'setGeneration',id:'direct',subject:'42',allow:false},{op:'manage'}]);
+  assert.doesNotMatch(panel.text,/付费生成已开通/);
+  assert.deepEqual(prompts,[]);
+});
+
+test('legacy mode must switch first, read grants stay read-only, and upgrading never enables billing',async()=>{
+  const read={...client,id:'read',createdAt:2,mode:'direct'};
+  const legacy={...direct,mode:'confirm'};
+  const {panel,click,buttons,calls}=await portal([grants(read,legacy),{},grants(read,direct)],'/manage');
+  assert.match(panel.text,/重新授权并选择读写权限.*先改为一次授权，再单独开通/);
+  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','改为一次授权','解除绑定']);
+  await click('改为一次授权');
+  assert.deepEqual(calls,[{op:'manage'},{op:'enableDirect',id:'direct',subject:'42',mode:'direct'},{op:'manage'}]);
+  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','开通付费生成','解除绑定']);
+});
+
+test('existing paid grants can still be disabled during service unavailability',async()=>{
+  const enabled={...direct,generation:true};
+  const {panel,calls,buttons,click}=await portal([{account,grants:[enabled],generationAvailable:false},{},
+    {account,grants:[direct],generationAvailable:false}],'/manage');
+  assert.deepEqual(buttons().map(b=>b.textContent),['关闭付费生成','解除绑定']);
+  await click('关闭付费生成');
+  assert.deepEqual(calls,[{op:'manage'},{op:'setGeneration',id:'direct',subject:'42',allow:false},{op:'manage'}]);
+  assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定']);
+  assert.match(panel.text,/无法查询余额或提交付费生成任务/);
+});
+
+test('uncertain billing decisions can only refresh the grant list and never replay a change',async()=>{
+  const {panel,calls,buttons,click}=await portal([grants(direct),new Response('',{status:503}),grants(direct)],'/manage');
+  await click('开通付费生成');
+  await click('确认开通付费生成');
+  assert.match(panel.text,/重新查看授权状态/);
+  assert.deepEqual(buttons().map(b=>b.textContent),['重新查看']);
+  await click('重新查看');
+  assert.deepEqual(calls.map(c=>c.op),['manage','setGeneration','manage']);
 });
 
 test('switching a single legacy grant takes one click, never requests broader scopes and reloads its state',async()=>{
