@@ -1,0 +1,20 @@
+{
+  "name": "yisama-canvas-mcp",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.14"
+  },
+  "exports": "./service.mjs",
+  "scripts": {
+    "demo": "node demo.mjs",
+    "test": "node --test test/*.test.mjs",
+    "start": "node launch.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7",
+    "express": "5.3.0"
+  }
+}

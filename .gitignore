@@ -1,0 +1,13 @@
+node_modules/
+coverage/
+.env
+.env.*
+*.key
+*.pem
+*.sqlite*
+*.db
+*.db-*
+*.log
+.state/
+.DS_Store
+Thumbs.db
