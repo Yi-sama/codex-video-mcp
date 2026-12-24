@@ -216,7 +216,7 @@ export function createApprovals({origin,active,db:storage,secret,execute,ttlMs=d
     if(row.writing||row.consumed||!row.collected||row.status!=='completed')return null;
     const {read,response:{structuredContent:data}}=unpack(row);
     if(!read||!Number.isSafeInteger(data?.revision))return null;
-    return {...read,revision:data.revision,title:data.title,approvalId:id};
+    return {...read,revision:data.revision,title:data.title,approvalId:id,nodeIds:data.nodes?.map(n=>n.id)};
   }
   function close() {
     if(closed)return;

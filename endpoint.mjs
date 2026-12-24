@@ -4,12 +4,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
-import { v2Tools, v2Plan, validateV2Args } from './lib/studio-v2.mjs';
-import { listVideo, validateVideoArgs, videoFields, videoTool } from './lib/video.mjs';
+import { maxSaveBytes, v2Tools, v2Plan, validateV2Args } from './lib/studio-v2.mjs';
+import { attachEstimates, listVideo, validateVideoArgs, videoFields, videoTool } from './lib/video.mjs';
 
 export const readScope = 'canvas:read';
 export const writeScope = 'canvas:write';
 const list = 'studio_v2_list_projects', get = 'studio_v2_get_project';
+const priceHelp = 'Use studio_v2_list_video_models for live rates. If absent from your tool list, call studio_v2_list_projects with only {"videoQuote":{}} or {"videoQuote":{"model":"exact ID"}}. This returns prices only.';
 const create = 'studio_v2_create_project', edit = 'studio_v2_edit_project';
 const writes = new Set([create, edit]);
 const resultTool = {
@@ -41,8 +42,11 @@ const publicCodes = new Set(['CONFIRMATION_REQUIRED','USER_DECLINED','REFRESH_RE
   'APPROVAL_UNAVAILABLE','APPROVAL_EXPIRED','RESULT_EXPIRED','APPROVAL_LIMIT','OPERATION_UNCERTAIN','FRAME_LIMIT_EXCEEDED',
   'CONNECTION_NOT_FOUND','DUPLICATE_REFERENCE','UNKNOWN_REFERENCE','INVALID_HISTORY',
   'INVALID_SOURCE','FILE_CONFLICT','WORKSPACE_CONFLICT','REVISION_NOT_FOUND','UNKNOWN_TOOL','CLASSIC_READ_ONLY',
-  'VIDEO_CATALOG_UNAVAILABLE','INVALID_VIDEO_SETTINGS']);
+  'VIDEO_CATALOG_UNAVAILABLE','INVALID_VIDEO_SETTINGS','NODE_PROTECTED','UNDO_UNAVAILABLE']);
 const hints = new Map([
+  ['NODE_PROTECTED','该节点关联素材或生成记录，无法安全删除。未保存修改。'],
+  ['UNDO_UNAVAILABLE','只能撤销本次绑定对该画布最近一次成功的编辑，且工作区之后不能有其他保存。请重新读取并核对 canUndo。'],
+  ['INVALID_REFERENCE','请检查连线模式、节点类型及关联引用。文生视频只接受文本输入。使用视频参考还需确认模型支持该输入。未保存修改。'],
   ['CLASSIC_READ_ONLY','旧版画布目前只读。请先在官网打开该画布并导入新版，再重新读取并编辑。'],
   ['INVALID_VIDEO_SETTINGS','模型或参数组合不可用，请用 studio_v2_list_video_models 核对可选值。未保存修改。'],
   ['VIDEO_CATALOG_UNAVAILABLE','暂时无法核实当前账号的视频模型或价格。未保存修改。']
@@ -71,7 +75,30 @@ function identity(auth) {
     ...(auth.extra.grantId && {grantId:auth.extra.grantId})});
 }
 
-async function executePlan(actor,{name,args,writing},workspace,signal,check) {
+async function pricePage(actor,workspace,current,data,signal,check) {
+  const videos=data.nodes?.filter(n=>n.type==='video' && n.model);
+  if (!videos?.length || data.source==='classic') return;
+  const project=current.manifest?.canvas?.projects?.[0]?.book?.projects?.find(p=>p.id===data.projectId);
+  const timeout=AbortSignal.timeout(5000);
+  try {
+    if (!workspace.videoCatalog || !Array.isArray(project?.nodes) || !Array.isArray(project?.connections)) {
+      denied('VIDEO_CATALOG_UNAVAILABLE');
+    }
+    const catalog=await workspace.videoCatalog(actor,AbortSignal.any([signal,timeout]));
+    check();
+    attachEstimates(catalog,project,videos);
+  } catch (e) {
+    check();
+    if (e.message!=='VIDEO_CATALOG_UNAVAILABLE' &&
+        !(timeout.aborted && ['TimeoutError','AbortError'].includes(e.name))) throw e;
+    for (const node of videos) {
+      node.priceStatus='unavailable';
+      delete node.estimate;
+    }
+  }
+}
+
+async function executePlan(actor,{name,args,writing},workspace,signal,check,undo) {
   check();
   if(name===videoTool.name) {
     const catalog=await workspace.videoCatalog(actor,signal);
@@ -82,6 +109,13 @@ async function executePlan(actor,{name,args,writing},workspace,signal,check) {
   check();
   const classic = name===edit && args.projectId.startsWith('classic-') &&
     !current.manifest?.canvas?.projects?.[0]?.book?.projects?.some(p=>p.id===args.projectId);
+  const reverting=name===edit && args.edits[0].op==='undo';
+  if (reverting && !classic) {
+    if (current.revision!==args.revision) denied('STALE_REVISION');
+    const undoRevision=undo?.previous(actor,args.projectId,current);
+    if (undoRevision===undefined) denied('UNDO_UNAVAILABLE');
+    current={...current,undoRevision};
+  }
   if(name===edit && !classic && args.edits.some(e=>videoFields.some(k=>Object.hasOwn(e,k)))) {
     if (current.revision!==args.revision) denied('STALE_REVISION');
     if (!workspace.videoCatalog) denied('VIDEO_CATALOG_UNAVAILABLE');
@@ -89,10 +123,20 @@ async function executePlan(actor,{name,args,writing},workspace,signal,check) {
     check();
   }
   const plan = workspace.plan ? workspace.plan(name,args,current) : v2Plan(name,args,current);
-  if (!writing) return reply(plan.result);
+  if (!writing) {
+    if (workspace.videoCatalog && (name===list || name===get)) plan.result.priceHelp=priceHelp;
+    if (name===get && !plan.result.readOnly) {
+      await pricePage(actor,workspace,current,plan.result,signal,check);
+      check();
+      plan.result.canUndo=undo?.previous(actor,args.projectId,current)!==undefined;
+      if (actor.writable && undo) plan.result.editHelp=
+        'studio_v2_edit_project supports delete with nodeId from this page and undo alone when canUndo is true. Only on explicit user request.';
+    }
+    return reply(plan.result);
+  }
   if (current.revision !== args.revision || !plan.manifest) denied('STALE_REVISION');
   const body = {baseRevision:args.revision,manifest:plan.manifest};
-  if (Buffer.byteLength(JSON.stringify(body)) > 8*1024*1024) denied('WORKSPACE_TOO_LARGE');
+  if (Buffer.byteLength(JSON.stringify(body)) > maxSaveBytes) denied('WORKSPACE_TOO_LARGE');
   check();
   let saved;
   try { saved = await workspace.write(actor,body,signal) }
@@ -102,15 +146,28 @@ async function executePlan(actor,{name,args,writing},workspace,signal,check) {
   }
   if (signal.aborted || !Number.isSafeInteger(saved?.revision) || saved.revision<=args.revision ||
       !isDeepStrictEqual(plan.manifest,saved.manifest)) denied('SAVE_UNCERTAIN');
-  return reply({...plan.result,revision:saved.revision,saved:true});
+  const result={...plan.result,revision:saved.revision,saved:true};
+  if (name===edit) {
+    result.canUndo=false;
+    try {
+      if (reverting) undo.consume(actor,args.revision);
+      else if (plan.undoBlocked) result.warning='本次修改已保存，但超出撤销快照或恢复请求的大小限制，无法撤销。';
+      else if (undo) result.canUndo=undo.record(actor,args.projectId,args.revision,saved);
+    } catch {
+      // A verified save stays successful even if the local receipt store fails.
+      // The incremented revision prevents reuse of an older receipt.
+      result.warning='本次修改已保存，撤销记录不可用。请勿重复提交。';
+    }
+  }
+  return reply(result);
 }
 
 // Keep the client transport, credentials and browser identity out of the queue.
-export async function executeApproved(actor,action,context,signal,active) {
+export async function executeApproved(actor,action,context,signal,active,undo) {
   const check=()=>{
     if (signal.aborted || !active(actor) || context.subject!==actor.subject) denied('NO_PERMISSION');
   };
-  try {return await executePlan(actor,action,context.workspace,signal,check)}
+  try {return await executePlan(actor,action,context.workspace,signal,check,undo)}
   catch(e) {
     // A missing write receipt must never be shown as a definitive failure.
     if(e.message==='SAVE_UNCERTAIN')throw e;
@@ -125,7 +182,7 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
     isDirect() ? directHelp + (actor.writable ? writeHelp : ' This connection is read-only.') : pendingHelp;
   const hasCatalog = typeof (approvals?.workspace ?? workspace)?.videoCatalog==='function';
   const available = hasCatalog ? [...v2Tools,videoTool] : v2Tools;
-  const server = new Server({name:'yisama-canvas',version:'0.5.0'}, {
+  const server = new Server({name:'yisama-canvas',version:'0.6.0'}, {
     capabilities:{tools:{}}, instructions:(demo ? 'Local simulation with synthetic data. ' : '') + instructions + help,
   });
   let view, busy = false;
@@ -133,6 +190,10 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
     const direct = isDirect();
     const tools=available.filter(t => actor.writable || !writes.has(t.name)).map(t => ({
       ...t,
+      ...(t.name===list && hasCatalog && {inputSchema:{...t.inputSchema,properties:{
+        ...t.inputSchema.properties,videoQuote:{...videoTool.inputSchema,
+          description:'Compatibility for clients missing the pricing tool. Use alone to return only video models and estimates.'}
+      }}}),
       description:t.description + (direct ? ' Runs immediately under direct access.' :
         approvals ? ' Returns a pending request for the user to approve on the website.' : ''),
       ...(approvals && !direct && writes.has(t.name) && {inputSchema:{...t.inputSchema,
@@ -150,7 +211,16 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
     let direct = false;
     try {
       const {authInfo, requestId} = extra;
-      const {name, arguments:input = {}} = params;
+      let {name, arguments:input = {}} = params;
+      // Cached clients may know only the original list/get/edit names.
+      // Normalize before validation and approval so the actual request is
+      // always displayed, scoped and executed as a read-only price query.
+      if (name===list && hasCatalog && Object.hasOwn(input,'videoQuote')) {
+        if (Object.keys(input).length!==1 || !input.videoQuote ||
+            typeof input.videoQuote!=='object' || Array.isArray(input.videoQuote)) denied('INVALID_ARGUMENTS');
+        name=videoTool.name;
+        input=input.videoQuote;
+      }
       const args={...input};
       const writing = writes.has(name);
       direct = isDirect() && name!==resultTool.name;
@@ -186,6 +256,7 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
       if(approvals && !direct && writing) {
         const id=args.readApprovalId??view?.approvalId;
         delete args.readApprovalId;
+        if(view?.approvalId && id!==view.approvalId) denied('REFRESH_REQUIRED');
         if(typeof id!=='string' || !/^[a-zA-Z0-9_-]{32}$/.test(id)) denied('REFRESH_REQUIRED');
         view=approvals.queue.readView(actor,id);
       }
@@ -194,6 +265,9 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
       else validateV2Args(name, args);
       if (writing && (view?.revision !== args.revision ||
           (name === create ? view.kind !== list : view.kind !== get || view.id !== args.projectId))) {
+        denied('REFRESH_REQUIRED');
+      }
+      if (name===edit && args.edits.some(e=>e.op==='delete' && !view.nodeIds?.includes(e.nodeId))) {
         denied('REFRESH_REQUIRED');
       }
       const action = {name,args:structuredClone(args),writing,...(name===edit && {title:view.title})};
@@ -208,8 +282,9 @@ function makeServer({actor, workspace, confirm, demo,approvals}) {
         if (accepted !== true) denied('USER_DECLINED');
       }
       if (!quoting) view = undefined;
-      const result=await executePlan(actor,action,direct?approvals.workspace:workspace,signal,check);
-      if (!writing && !quoting) view={kind:name,revision:result.structuredContent.revision,id:args.projectId,title:result.structuredContent.title};
+      const result=await executePlan(actor,action,direct?approvals.workspace:workspace,signal,check,approvals?.undo);
+      if (!writing && !quoting) view={kind:name,revision:result.structuredContent.revision,id:args.projectId,
+        title:result.structuredContent.title,nodeIds:result.structuredContent.nodes?.map(n=>n.id)};
       return result;
     } catch (e) {
       return failure(e.name==='AbortError'?Error('CANCELLED'):e,direct?directHint(params.name,e.message):undefined);

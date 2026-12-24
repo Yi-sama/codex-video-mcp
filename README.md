@@ -1,6 +1,6 @@
 # 无限画布 MCP
 
-在 Codex、Claude Code 等客户端中查看云端画布，查询当前账号可用的视频模型和报价。允许编辑后，还能新建项目、重命名项目和画布，或保存视频草稿参数。旧版项目可直接查看，导入新版后可编辑。连接官网服务无需安装无限助手或下载本仓库。
+在 Codex、Claude Code 等客户端中查看云端画布和视频节点的预估费用，查询当前账号可用的视频模型和报价。允许编辑后，还能新建和重命名项目、编辑画布、删除草稿节点或撤销上一次编辑。旧版项目可直接查看，导入新版后可编辑。连接官网服务无需安装无限助手或下载本仓库。
 
 **远程地址**　`https://api.yisama.asia/mcp` · Streamable HTTP · OAuth 2.1 + PKCE
 
@@ -34,7 +34,9 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 2. 默认只读，应用可读取画布结构、正文、提示词和视频参数，也可查询视频报价。勾选「允许新建和编辑」后，应用可以直接保存到云端。
 3. 点击「允许只读访问」或「允许读写访问」，返回客户端，试着说「用 yisama-cloud 列出我首页的项目和各项目下的画布」。
 
-**已经绑定过的应用**可在[授权管理](https://api.yisama.asia/canvas-oauth/manage)查看当前模式。若显示「逐次确认」，点击「改为一次授权」即可对后续操作生效。只读权限保持只读，已提交的申请仍需单独处理。若要增加写入权限，请在客户端重新发起授权并选择读写。
+**升级到 0.6.0 无需重新授权。** 原有读写权限包含删除草稿节点和撤销编辑。一次授权模式下，这两项操作会直接保存到云端。只读权限保持只读。若要增加写入权限，请在客户端重新发起授权并选择读写。
+
+可在[授权管理](https://api.yisama.asia/canvas-oauth/manage)查看当前模式。若显示「逐次确认」，点击「改为一次授权」即可对后续操作生效。已提交的申请仍需单独处理。
 
 支持刷新令牌的客户端绑定后长期有效。访问令牌有效期为 15 分钟，由客户端按需刷新。你可以随时在授权管理中解除绑定，该应用随即失去访问权限，待确认的申请和未领取的结果也会失效。请勿转发回调地址、授权码或确认链接。此服务无法查询余额或提交付费生成任务。
 
@@ -49,10 +51,10 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 | 名称 | 用途 | 授权范围 |
 | --- | --- | --- |
 | `studio_v2_list_projects` | 分页列出首页项目、每个项目下的画布及工作区版本 | 只读 |
-| `studio_v2_get_project` | 读取画布名、所属项目名、节点、连线和新版画布已保存的视频参数。设置 `includeText: true` 才返回经处理的正文和提示词摘要 | 只读 |
+| `studio_v2_get_project` | 读取画布名、所属项目名、节点和连线。新版画布还返回视频参数、报价状态和 `canUndo`。设置 `includeText: true` 才返回经处理的正文和提示词摘要 | 只读 |
 | `studio_v2_list_video_models` | 按账号列出可用视频模型、参数选项和报价，可指定模型或参数筛选 | 只读 |
 | `studio_v2_create_project` | 新建一个包含一张同名空白画布的新版项目 | 读写 |
-| `studio_v2_edit_project` | 修改新版画布的节点、文本、连线和视频参数，重命名画布或所属项目 | 读写 |
+| `studio_v2_edit_project` | 修改新版画布的节点、文本、连线和视频参数，重命名画布或所属项目，删除草稿节点，或单独撤销上一次编辑 | 读写 |
 | `canvas_operation_result` | 仅用于按原申请 `id` 查询或领取逐次确认的结果 | 与原申请相同 |
 
 ### 一次授权后的调用顺序
@@ -89,7 +91,39 @@ claude mcp add --transport http yisama-cloud https://api.yisama.asia/mcp
 
 4. 保存成功后，再用相同的 `projectId` 调用 `studio_v2_get_project`。核对 `groupTitle`、`title`，按保存结果的 `created[].id` 在 `nodes[]` 中查看视频参数。修改已有视频时可用 `{"op":"update","nodeId":"clip-demo","seconds":5}`，并传入最新读取的版本号。
 
+读取新版画布时，已配置的视频节点会自动返回 `priceStatus`。若只想了解现有草稿的预估费用，直接读取画布即可。
+
+旧会话如果没有加载 `studio_v2_list_video_models`，可以用 `studio_v2_list_projects` 单独传入 `{"videoQuote":{}}`。这次调用只查询模型和价格，筛选及分页参数放在 `videoQuote` 内，和独立报价工具相同。如果客户端按旧版参数表拒绝新字段，请新开会话刷新工具列表，无需重新绑定。
+
+| 节点的 `priceStatus` | 含义 |
+| --- | --- |
+| `ok` | `node.estimate` 包含与模型查询相同的报价字段，并附带计价单位 `unit`（秒或次）。查看 `rate` 和 `total` 了解单价和预估总价。 |
+| `unavailable` | 目录或价格信息暂时不可用。仍可读取画布，稍后重新读取即可查询报价。 |
+| `invalid` | 已保存的参数不完整或当前不可用。用 `studio_v2_list_video_models` 核对模型和参数。 |
+
 模型的 `qualities`、`sizes`、`modes`、`durations` 分别对应分辨率、画幅、模式和时长。若 `omitDuration` 为真，省略 `seconds`。报价按 `unit` 显示每秒或每次单价，实际费用以官网结算为准。用视频作参考时，在报价查询中加 `"referenceVideo":true`，模式选「全能参考」。若 `estimate.total` 为 `null`，还需在 `subtotal` 上加上参考视频输入秒数乘以 `extraPerInputSecond`。只把可选参数写入节点，报价和 `referenceVideo` 不属于编辑字段。
+
+### 删除草稿节点
+
+仅在用户明确要求删除时调用。先用 `studio_v2_get_project` 核对画布和节点。**所有待删节点都必须出现在最近一次读取返回的同一页 `nodes[]` 中**。若目标在其他页，先用 `offset` 和 `limit` 翻到该页。将实际节点编号和本次读取的版本传给 `studio_v2_edit_project`。
+
+```json
+{"projectId":"board-demo","revision":13,"edits":[{"op":"delete","nodeId":"clip-demo"}]}
+```
+
+删除会同时移除节点内容、所有相关连线和星标。仅支持普通文本、图片或视频草稿。分组及其成员、正在运行的节点，以及涉及素材、任务或特殊引用的节点均受保护。不能删除画布或项目。同一请求中的编辑会整批保存，任何一项未通过校验，整批都不会写入。
+
+### 撤销上一次编辑
+
+新版画布的读取和编辑结果通过 `canUndo` 表示能否撤销。操作前重新读取同一画布，确认 `canUndo: true`，再将最新版本传给 `studio_v2_edit_project`。`undo` 必须单独提交。
+
+```json
+{"projectId":"board-demo","revision":14,"edits":[{"op":"undo"}]}
+```
+
+撤销会回退当前账号通过同一 OAuth 绑定在这张画布上最近一次成功提交的**整批编辑**，包括删除节点、修改连线和重命名所属项目。编辑提交后，只要工作区有新修改，即使只改了另一张画布，原批次也无法撤销。重连后可用原绑定重新读取并查看 `canUndo`。新建项目无法撤销。
+
+撤销成功后返回 `canUndo: false`，不能连续回退或重做。如果返回 `UNDO_UNAVAILABLE`，请重新读取并核对云端内容，避免重复提交。
 
 ### 仍使用逐次确认的应用
 

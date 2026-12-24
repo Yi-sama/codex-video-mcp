@@ -116,6 +116,7 @@ test('legacy confirmation distinguishes saved parameters, board and project rena
   const preview=async action=>(await portal([{account,pending:{...pending.pending,action}}])).panel;
   const read=await preview({name:'studio_v2_get_project',writing:false,args:board});
   assert.match(read.text,/读取画布结构和视频参数/);
+  assert.match(read.text,/已配置的视频节点.*预估费用或报价状态/);
   assert.doesNotMatch(read.text,/正文和提示词|设置视频参数/);
   const edit=edits=>preview({name:'studio_v2_edit_project',writing:true,args:{...board,revision:3,edits}});
   const rename={op:'rename',title:'第一幕'};
@@ -126,6 +127,38 @@ test('legacy confirmation distinguishes saved parameters, board and project rena
   assert.match(mixed.text,/共 3 项修改\n重命名所属项目\n重命名当前画布\n设置视频参数/);
   assert.equal(mixed.querySelectorAll('details')[0].open,true);
   assert.match(mixed.text,/短片.*第一幕.*"seconds": 5.*不会触发生成.*确认保存到云端/s);
+});
+
+const editing=edits=>({account,pending:{...pending.pending,action:{
+  name:'studio_v2_edit_project',writing:true,title:'第一幕',args:{projectId:'board',revision:7,edits}
+}}});
+
+test('deletion lists the exact targets and warns about links and stars even in a mixed edit',async()=>{
+  const request=editing([{op:'delete',nodeId:'draft-1'},{op:'rename',title:'新标题'},{op:'delete',nodeId:'draft-2'}]);
+  const {panel,buttons,click,calls}=await portal([request,{status:'declined'}]);
+  assert.equal(panel.querySelectorAll('h1')[0].textContent,'删除画布节点');
+  const summary=panel.querySelectorAll('div').find(node=>node.className==='detail');
+  assert.match(summary.text,/测试应用\n第一幕\n画布编号 board\n工作区版本 7\n共 3 项修改\n删除 2 个草稿节点，编号 draft-1、draft-2\n重命名当前画布/);
+  assert.match(panel.querySelectorAll('p')[0].text,/连线和星标.*明确要求删除.*再次修改后将无法撤销/);
+  assert.equal(panel.querySelectorAll('details')[0].open,true);
+  assert.deepEqual(buttons().map(b=>b.textContent),['拒绝','确认删除并保存']);
+  await click('拒绝');
+  assert.deepEqual(calls.slice(1),[{op:'decide',id:'request',allow:false,subject:'42'}]);
+  assert.match(panel.text,/已拒绝/);
+  assert.doesNotMatch(panel.text,/draft-1|draft-2|新标题/);
+});
+
+test('undo explains the binding, whole batch and shared name before a single decision',async()=>{
+  const {panel,buttons,click,calls}=await portal([editing([{op:'undo'}]),{status:'completed',writing:true,expiresAt}]);
+  assert.equal(panel.querySelectorAll('h1')[0].textContent,'撤销上一次编辑');
+  assert.match(panel.text,/第一幕\n画布编号 board\n工作区版本 7/);
+  assert.match(panel.querySelectorAll('p')[0].text,/当前绑定.*整批编辑.*所属项目名.*新修改时无法撤销.*不能继续回退/);
+  assert.doesNotMatch(panel.text,/删除画布节点|共 1 项修改/);
+  assert.deepEqual(buttons().map(b=>b.textContent),['拒绝','确认撤销并保存']);
+  await Promise.all([click('确认撤销并保存'),click('确认撤销并保存')]);
+  assert.deepEqual(calls.slice(1),[{op:'decide',id:'request',allow:true,subject:'42'}]);
+  assert.match(panel.text,/已保存到云端/);
+  assert.doesNotMatch(panel.text,/第一幕|撤销上一次编辑/);
 });
 
 test('a stale page closed by revocation cannot offer another decision',async()=>{
@@ -158,6 +191,7 @@ test('connection guide explains direct access and where to update existing grant
   assert.match(panel.text,/绑定长期有效.*随时.*解除.*一次授权.*无需逐次确认.*授权管理.*改为一次授权/);
   assert.match(panel.text,/首页的项目.*旧版项目只读.*官网打开项目并导入新版.*重新列出项目/);
   assert.match(panel.text,/视频模型和报价.*调整视频参数.*重命名项目和画布/);
+  assert.match(panel.text,/预估费用.*明确要求删除草稿节点.*撤销.*上一次编辑/);
   assert.doesNotMatch(panel.text,/每次读取和保存都需要/);
   assert.deepEqual(calls,[]);
 });
@@ -178,10 +212,11 @@ test('new consent describes direct access, defaults to read, and requires an exp
     assert.match(panel.text,/允许只读访问/);
     if(app===client){
       assert.equal(write,undefined);
-      assert.doesNotMatch(panel.text,/允许新建和编辑|重命名|读写访问/);
+      assert.doesNotMatch(panel.text,/允许新建和编辑|重命名|读写访问|删除草稿节点|撤销上一次编辑/);
     }else{
       assert.ok(!write.checked);
       assert.match(panel.text,/允许新建和编辑.*重命名项目和画布.*视频参数.*直接保存到云端.*旧版项目只读/);
+      assert.match(panel.text,/删除草稿节点及其连线和星标.*撤销.*上一次编辑/);
     }
     if(choice==='write'){
       write.checked=true;
@@ -202,6 +237,7 @@ test('switching a single legacy grant takes one click, never requests broader sc
     const {panel,calls,click,prompts,buttons}=await portal([before,{},after],'/manage');
     assert.match(panel.text,/绑定长期有效.*随时解除.*无法访问画布或领取结果.*无法查询余额或提交付费/);
     assert.match(panel.text,app===client?/只读 · 逐次确认.*无法新建或修改/:/可读写 · 逐次确认.*将修改保存到云端/);
+    if(app===writable)assert.match(panel.text,/可读写 · 逐次确认.*删除草稿节点.*撤销上一次编辑.*无需逐次确认/);
     assert.match(panel.text,/后续操作无需逐次确认.*已提交的申请仍需单独处理/);
     assert.deepEqual(buttons().map(b=>b.textContent),['解除绑定','改为一次授权','解除绑定']);
     assert.deepEqual(calls,[{op:'manage'}]);

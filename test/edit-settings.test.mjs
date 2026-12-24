@@ -31,6 +31,44 @@ const apply = (w, edits, projectId = 'a') => v2Plan(edit, { projectId, revision:
 const read = (plan, projectId = 'a', includeText = false) => v2Plan(get, { projectId, includeText },
   { revision: plan.result.baseRevision + 1, manifest: plan.manifest }).result;
 
+test('undo restores stars, ordered links and group names while retaining chat and completed runs', () => {
+  const w = state([
+    { id: 'caption', type: 'text', metadata: { content: 'Original' } },
+    { id: 'clip', type: 'video', metadata: { studioRun: { status: 'success', nodeId: 'clip' } } },
+  ], [{ id: 'link', fromNodeId: 'caption', toNodeId: 'clip' }]);
+  const book = entry(w).book;
+  book.starred = ['clip', 'caption', 'other'];
+  book.projects[1].nodes.push({ id: 'other', type: 'text' });
+  Object.assign(board(w), { activeChatId: 'chat', chatSessions: [{ id: 'chat', messages: [{ text: 'Private' }] }] });
+  book.creationHistory = { version: 1, threads: [] };
+  const before = structuredClone(w);
+  const edit = apply(w, [{ op: 'rename', title: 'Draft' }, { op: 'renameProject', title: 'Group' },
+    { op: 'update', nodeId: 'clip', prompt: 'New' }, { op: 'delete', nodeId: 'caption' }]);
+  assert.deepEqual(edit.result.removed, [{ id: 'caption', connections: 1 }]);
+  assert.deepEqual(entry(edit).book.starred, ['clip', 'other']);
+  assert.deepEqual(board(edit).connections, []);
+  assert.deepEqual(w, before);
+  const saved = { revision: 5, manifest: edit.manifest };
+  const undo = [{ op: 'undo' }];
+  assert.throws(() => apply(saved, undo), /UNDO_UNAVAILABLE/);
+  assert.throws(() => apply({ ...saved, undoRevision: 3 }, undo), /UNDO_UNAVAILABLE/);
+  const restored = apply({ ...saved, undoRevision: 4 }, undo);
+  assert.deepEqual(entry(restored).book, book);
+  assert.deepEqual(entry(restored).canvasV2History.map(v => v.revision), [5, 4]);
+  assert.equal(restored.result.groupTitle, '旧标题');
+  assert.equal(JSON.stringify(restored.result).includes('Private'), false);
+});
+
+test('deleting new aliases, duplicate removals and downstream references cannot save partial edits', () => {
+  const w = state([{ id: 'draft', type: 'text' }]), before = structuredClone(w);
+  const remove = { op: 'delete', nodeId: 'draft' };
+  assert.throws(() => apply(w, [{ op: 'create', type: 'text', ref: 'x' }, { ...remove, nodeId: '$x' }]), /INVALID_ARGUMENTS/);
+  assert.throws(() => apply(w, [remove, remove]), /NODE_NOT_FOUND/);
+  assert.throws(() => apply(w, [remove, { op: 'create', type: 'image', references: ['draft'] }]), /NODE_NOT_FOUND/);
+  assert.throws(() => apply(w, [{ ...remove, title: 'No' }]), /INVALID_ARGUMENTS/);
+  assert.deepEqual(w, before);
+});
+
 test('board and project renames stay separate, including the legacy implicit project name', () => {
   const w = state(), before = structuredClone(w);
   const first = apply(w, [{ op: 'rename', title: '  新画布  ' }]);
@@ -136,7 +174,7 @@ test('settings fail closed without a catalog or with unsupported choices, plain 
 
 test('schema and runtime reject cross-type settings, unsafe values, unsupported fields and malformed operations', () => {
   const props = v2Tools.find(t => t.name === edit).inputSchema.properties.edits.items.properties;
-  assert.deepEqual(props.op.enum.slice(-2), ['rename', 'renameProject']);
+  assert.deepEqual(props.op.enum.slice(-4), ['rename', 'renameProject', 'delete', 'undo']);
   for (const key of Object.keys(settings)) assert.ok(Object.hasOwn(props, key));
   assert.equal(props.seconds.type, 'integer');
   const create = { op: 'create', type: 'video' };

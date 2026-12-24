@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { listVideo, readVideo, resolveVideo, validateVideoArgs, validateVideoInputs, videoTool } from '../lib/video.mjs';
+import { attachEstimates, listVideo, readVideo, resolveVideo, validateVideoArgs, validateVideoInputs, videoTool } from '../lib/video.mjs';
 
 const model = 'A::Demo Video（A）';
 const upload = { protocol: 'gway', images: 2, videos: 1, audios: 1, max_files: 3, max_file_bytes: 1024 };
@@ -190,4 +190,82 @@ test('read-back only exposes bounded settings and drops sensitive, malformed and
     'www.example.invalid', 'canvas-v2-x-' + 'a'.repeat(64)]) {
     assert.deepEqual(readVideo({ model: value, size: value, quality: value }), {});
   }
+});
+
+const settings = { model, quality: '720p', seconds: 10, size: '9:16', videoMode: '全能参考' };
+const draft = (id, fields) => ({ id, type: 'video', metadata: { ...settings, ...fields } });
+const page = nodes => nodes.map(({ id, type, metadata }) => ({ id, type, ...readVideo(metadata) }));
+
+test('page estimates match explicit prices, parse the catalog once and keep original board data private', () => {
+  const { source } = fixture();
+  const project = { nodes: [draft('a', { seconds: '10', prompt: 'private', content: 'local:clip' }), draft('b')],
+    connections: [] };
+  const nodes = page(project.nodes);
+  const before = structuredClone({ project, source });
+  const row = listVideo(source, settings).models[0];
+  let reads = 0;
+  attachEstimates({ ...source, get catalog() { reads++; return source.catalog; } }, project, nodes);
+  assert.equal(reads, 1);
+  assert.deepEqual({ project, source }, before);
+  assert.deepEqual(nodes, ['a', 'b'].map(id => ({ id, type: 'video', ...settings, priceStatus: 'ok',
+    estimate: { ...row.estimate, unit: '秒' } })));
+  assert.throws(() => attachEstimates(null, project, nodes), /VIDEO_CATALOG_UNAVAILABLE/);
+});
+
+test('only usable linked videos on the full board activate a reference rate or input surcharge', () => {
+  const { source, clip, card } = fixture();
+  clip.video_reference = upload;
+  card.prices[0].price_per_second_with_reference_video = 0.1;
+  const inputs = [
+    draft('outside', { content: 'local:movie' }), draft('empty', { content: '' }),
+    draft('failed', { content: 'local:failed', generationFailure: {} }),
+    { id: 'still', type: 'image', metadata: { content: 'local:photo' } },
+  ];
+  const outputs = [
+    draft('active'), draft('text', { videoMode: '文生视频' }), draft('frames', { videoMode: '首尾帧' }),
+    draft('inactive', { content: 'local:own' }), draft('unpriced', { quality: '1080p' }),
+  ];
+  const connections = ['active', 'text', 'frames', 'unpriced'].map(toNodeId => ({ fromNodeId: 'outside', toNodeId }));
+  for (const fromNodeId of ['empty', 'failed', 'still', 'inactive']) connections.push({ fromNodeId, toNodeId: 'inactive' });
+  const project = { nodes: [...inputs, ...outputs], connections };
+  const nodes = page(outputs);
+  attachEstimates(source, project, nodes);
+  assert.deepEqual(nodes.map(n => n.priceStatus), ['ok', 'ok', 'ok', 'ok', 'invalid']);
+  assert.deepEqual(nodes.map(n => n.estimate?.referenceVideo), [true, false, false, false, undefined]);
+  assert.deepEqual(nodes.map(n => n.estimate?.total), ['$1.50', '$0.015015', '$0.015015', '$0.015015', undefined]);
+  card.prices[0].reference_price_per_second = 0.05;
+  attachEstimates(source, project, nodes);
+  assert.deepEqual(nodes[0].estimate, { ...settings, unit: '秒', referenceVideo: true, rate: '$0.001502',
+    subtotal: '$0.015015', extraPerInputSecond: '$0.075', total: null });
+  assert.equal(nodes[0].priceStatus, 'ok');
+  assert.equal(nodes[1].estimate.total, '$0.015015');
+  assert.doesNotMatch(JSON.stringify(nodes), /local:|outside/);
+});
+
+test('incomplete, obsolete and unsupported drafts get no default price, unrelated nodes are untouched', () => {
+  const { source } = fixture();
+  const invalid = [{ model: 'retired' }, { quality: undefined }, { size: '' }, { seconds: undefined },
+    { seconds: '05' }, { seconds: 6 }, { quality: '4K' }, { size: '1:1' }, { videoMode: '' }, { videoMode: '视频编辑' }];
+  const project = { nodes: invalid.map((fields, i) => draft(String(i), fields)), connections: [] };
+  const skipped = [{ id: 'a', type: 'image', model }, { id: 'b', type: 'video' }, { id: 'c', type: 'video', model: 'local:bad' }];
+  const nodes = [...page(project.nodes), ...structuredClone(skipped)];
+  nodes[0].estimate = { total: 'old' };
+  attachEstimates(source, project, nodes);
+  assert.deepEqual(nodes.slice(0, invalid.length), page(project.nodes).map(n => ({ ...n, priceStatus: 'invalid' })));
+  assert.deepEqual(nodes.slice(invalid.length), skipped);
+});
+
+test('per-request estimates allow omitted or empty duration but reject malformed or incompatible saved values', () => {
+  const { source, card, clip, profile } = fixture();
+  clip.video_reference = { ...upload, protocol: 'reference_limits' };
+  delete clip.parameters.groups;
+  profile.durations = [];
+  Object.assign(card, { unit: 'request', duration_seconds: [], prices: [{ resolution: '720p', price_per_request: 0.7 }] });
+  const project = { nodes: ['', undefined, 5, '05'].map((seconds, i) => draft(String(i), { seconds })), connections: [] };
+  const nodes = page(project.nodes);
+  attachEstimates(source, project, nodes);
+  assert.deepEqual(nodes.map(n => n.priceStatus), ['ok', 'ok', 'invalid', 'invalid']);
+  assert.deepEqual(nodes[0].estimate, { model, quality: '720p', size: '9:16', videoMode: '全能参考',
+    referenceVideo: false, rate: '$1.05', unit: '次', total: '$1.05' });
+  assert.deepEqual(nodes[1].estimate, nodes[0].estimate);
 });

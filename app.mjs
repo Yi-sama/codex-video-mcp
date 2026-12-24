@@ -7,6 +7,7 @@ import {createCanvasService} from './service.mjs';
 import {createProvider,validRedirectUri} from './oauth.mjs';
 import {createApprovals} from './approval.mjs';
 import {executeApproved} from './endpoint.mjs';
+import {createUndo} from './lib/undo.mjs';
 import {join} from 'node:path';
 
 const prefix='/canvas-oauth';
@@ -17,7 +18,9 @@ export function createApp({origin,db,clientSecretKey,site}) {
   const active=a=>provider.active(a.subject,a.grantId,a.clientId);
   const direct=a=>provider.direct(a.subject,a.grantId,a.clientId);
   const workspace=site.directWorkspace;
-  const queue=createApprovals({origin,active,db,secret:clientSecretKey,execute:executeApproved});
+  const undo=createUndo(db);
+  const queue=createApprovals({origin,active,db,secret:clientSecretKey,
+    execute:(...args)=>executeApproved(...args,undo)});
   const base=origin+prefix,methods=['none','client_secret_post'];
   const metadata={
     issuer:origin+'/',authorization_endpoint:base+'/authorize',registration_endpoint:base+'/register',
@@ -27,7 +30,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
     token_endpoint_auth_methods_supported:methods,revocation_endpoint_auth_methods_supported:methods
   };
   const {app,close}=createCanvasService({resourceUrl:origin+'/mcp',oauthMetadata:metadata,
-    verifier:provider,approvals:{queue,active,direct,workspace}});
+    verifier:provider,approvals:{queue,active,direct,workspace,undo}});
   app.set('trust proxy','loopback');
   app.get('/.well-known/oauth-protected-resource',(_req,res)=>res.set('Access-Control-Allow-Origin','*').json({
     resource:origin+'/mcp',authorization_servers:[metadata.issuer],scopes_supported:metadata.scopes_supported,
@@ -56,7 +59,7 @@ export function createApp({origin,db,clientSecretKey,site}) {
   app.use(prefix+'/revoke',revocationHandler({provider}));
   app.get(prefix+'/health',(_req,res)=>{
     db.prepare('SELECT 1 FROM oauth_config').get();
-    res.json({service:'yisama-canvas',version:'0.5.0',ok:true});
+    res.json({service:'yisama-canvas',version:'0.6.0',ok:true});
   });
   for(const route of ['','/manage','/consent','/confirm'])app.get(prefix+route,(_req,res)=>res.sendFile(join(web,'index.html'),{cacheControl:false}));
   for(const file of ['portal.js','portal.css'])app.get(prefix+'/'+file,(_req,res)=>res.sendFile(join(web,file),{cacheControl:false}));
